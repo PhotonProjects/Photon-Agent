@@ -55,8 +55,6 @@ pub mod option {
     pub const MESSAGE: u8 = 56;
     pub const RENEWAL_TIME: u8 = 58;
     pub const REBINDING_TIME: u8 = 59;
-    pub const CLIENT_ID: u8 = 61;
-    pub const DOMAIN_SEARCH: u8 = 119;
     pub const END: u8 = 255;
     pub const PAD: u8 = 0;
 }
@@ -136,8 +134,6 @@ pub struct Message {
     pub hostname: Option<String>,
     /// Option 55, the options the client wants back.
     pub parameter_list: Vec<u8>,
-    /// Option 61, which identifies a client that does not use its MAC.
-    pub client_id: Option<Vec<u8>>,
 }
 
 impl Message {
@@ -177,7 +173,6 @@ impl Message {
                 ok.then_some(s)
             }),
             parameter_list: get(option::PARAMETER_LIST).map(<[u8]>::to_vec).unwrap_or_default(),
-            client_id: get(option::CLIENT_ID).map(<[u8]>::to_vec),
         })
     }
 

@@ -108,27 +108,6 @@ pub fn sd_notify(state: &str) {
 #[cfg(not(unix))]
 pub fn sd_notify(_state: &str) {}
 
-/// Drop guard running a closure when it goes out of scope.
-///
-/// Used to release busy flags and clean temporary state on every exit path,
-/// early returns and panics included. Bind it to a named variable (`_guard`):
-/// `let _ = Defer::new(..)` runs the closure immediately.
-pub struct Defer<F: FnOnce()>(Option<F>);
-
-impl<F: FnOnce()> Defer<F> {
-    pub fn new(f: F) -> Self {
-        Self(Some(f))
-    }
-}
-
-impl<F: FnOnce()> Drop for Defer<F> {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

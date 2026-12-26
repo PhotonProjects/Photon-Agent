@@ -179,19 +179,17 @@ fn spawn_memory_release(shutdown: CancellationToken) {
 /// zero, so that the systemd unit's `Restart=on-failure` brings it back.
 async fn wait_for_signal(api: tokio::task::JoinHandle<Result<()>>) -> &'static str {
     tokio::pin!(api);
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return "SIGINT",
-            _ = terminate() => return "SIGTERM",
-            result = &mut api => return match result {
-                Ok(Ok(())) => "the api server stopped",
-                Ok(Err(e)) => {
-                    tracing::error!(error = %format!("{e:#}"), "the api server failed");
-                    "the api server failed"
-                }
-                Err(_) => "the api server panicked",
-            },
-        }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = terminate() => "SIGTERM",
+        result = &mut api => match result {
+            Ok(Ok(())) => "the api server stopped",
+            Ok(Err(e)) => {
+                tracing::error!(error = %format!("{e:#}"), "the api server failed");
+                "the api server failed"
+            }
+            Err(_) => "the api server panicked",
+        },
     }
 }
 

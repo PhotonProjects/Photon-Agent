@@ -253,11 +253,23 @@ impl Hypervisor for Driver {
         let nodes: Vec<String> = status.iter().filter(|e| e.kind == "node").map(|e| e.name.clone()).collect();
 
         if !nodes.is_empty() && !nodes.contains(&self.node) {
+            // The cluster marks the node answering the call, which is the one
+            // the agent sits on, so the fix can be named rather than guessed.
+            let local = status.iter().find(|e| e.kind == "node" && e.local == Some(true)).map(|e| e.name.as_str());
             tracing::warn!(
                 configured = %self.node,
                 known = ?nodes,
+                detected = ?local,
                 "the configured node name is not one the cluster knows; set hypervisor.proxmox.node"
             );
+        }
+        // An offline node answers nothing, so its machines and backups are
+        // missing from every listing. Say so once rather than letting each
+        // call log its own failure.
+        let offline: Vec<&str> =
+            status.iter().filter(|e| e.kind == "node" && e.online == Some(false)).map(|e| e.name.as_str()).collect();
+        if !offline.is_empty() {
+            tracing::warn!(nodes = ?offline, "some cluster nodes are offline; their machines will not be listed");
         }
         Ok(HypervisorInfo {
             driver: "proxmox".into(),
@@ -343,6 +355,10 @@ impl Hypervisor for Driver {
                 created: v.ctime.map(|c| c as i64),
                 notes: v.notes,
                 protected: v.protected.unwrap_or(false),
+                // No verification report means "not known", not "failed": the
+                // job may simply not have run yet.
+                verified: v.verification.as_ref().and_then(|r| r.state.as_deref()).map(|s| s == "ok"),
+                encrypted: v.encrypted.unwrap_or(false),
                 id: v.volid,
             })
             .collect())
@@ -528,7 +544,7 @@ impl Hypervisor for Driver {
     async fn reconfigure(&self, id: &MachineId, spec: &MachineSpec) -> Result<()> {
         let cfg = config::get();
         let current = self.config_of(id).await?;
-        let (mut params, removed) = match id.kind {
+        let (mut params, mut removed) = match id.kind {
             MachineKind::Qemu => {
                 let seed = (spec.cloud_init.is_some()).then(|| cfg.machines.cloudinit_storage.clone());
                 let params = qemu::spec_params(spec, id.id, seed.as_deref());
@@ -541,6 +557,24 @@ impl Hypervisor for Driver {
                 (params, removed)
             }
         };
+        // Raw cloud-init documents are files on the node, not configuration
+        // keys, so `spec_params` cannot produce them: they are rewritten here
+        // and the reference to them dropped when the spec no longer has any.
+        if id.kind == MachineKind::Qemu {
+            let custom = match &spec.cloud_init {
+                Some(ci) => snippets::write(&id.node, &id.uuid, ci, &self.client).await?,
+                None => None,
+            };
+            match custom {
+                Some(value) => params.push(p("cicustom", value)),
+                None => {
+                    snippets::remove(&id.node, &id.uuid, &self.client).await;
+                    if current.contains_key("cicustom") {
+                        removed.push("cicustom".into());
+                    }
+                }
+            }
+        }
         // Never drop the tag that ties the machine to the Panel.
         params.retain(|(k, _)| k != "tags");
         params.push(p("tags", self.tags_param(&id.uuid, &spec.tags)));
@@ -576,6 +610,11 @@ impl Hypervisor for Driver {
             params.push(p("skiplock", 1));
         }
         let upid: String = self.client.delete(&self.base(id), &params).await?;
+        // The cloud-init documents sit on a snippet storage, outside the
+        // machine's configuration, so Proxmox leaves them behind.
+        if id.kind == MachineKind::Qemu {
+            snippets::remove(&id.node, &id.uuid, &self.client).await;
+        }
         tracing::info!(machine = %id, "deleting a machine");
         Ok(task(&id.node, upid))
     }
@@ -807,8 +846,8 @@ impl Hypervisor for Driver {
                         format: v.format.clone(),
                         notes: v.notes.clone(),
                         protected: v.protected,
-                        verified: None,
-                        encrypted: false,
+                        verified: v.verified,
+                        encrypted: v.encrypted,
                         storage: storage.name.clone(),
                         id: v.id,
                     });
@@ -818,7 +857,7 @@ impl Hypervisor for Driver {
                 break;
             }
         }
-        out.sort_by(|a, b| b.created.cmp(&a.created));
+        out.sort_by_key(|b| std::cmp::Reverse(b.created));
         Ok(out)
     }
 

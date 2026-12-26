@@ -104,6 +104,10 @@ pub struct AddressPool {
     /// VLAN tag set on interfaces attached to this pool.
     #[serde(default)]
     pub vlan: Option<u16>,
+    /// Interface MTU handed to clients. Left out of the lease when unset,
+    /// which leaves the guest on its own default of 1500.
+    #[serde(default)]
+    pub mtu: Option<u16>,
 }
 
 /// An inclusive range of addresses inside a pool's subnet.

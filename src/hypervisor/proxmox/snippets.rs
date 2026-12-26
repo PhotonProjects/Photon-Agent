@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::client::{Client, Params, segment};
+use super::client::{Client, segment};
 use crate::hypervisor::error::{HypervisorError, Result};
 use crate::hypervisor::types::CloudInit;
 
@@ -117,11 +117,6 @@ async fn snippet_location(node: &str, client: &Client) -> Result<(String, PathBu
         )));
     }
     Ok((cfg.storage, dir))
-}
-
-/// Parameters removing the `cicustom` reference from a machine.
-pub fn clear_params() -> Params {
-    vec![("delete".to_string(), "cicustom".to_string())]
 }
 
 #[cfg(test)]

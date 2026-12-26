@@ -292,6 +292,13 @@ impl<'a> Handler<'a> {
         if msg.wants(option::DOMAIN_NAME) && !pool.domain.is_empty() {
             reply.option_str(option::DOMAIN_NAME, &pool.domain);
         }
+        // A bridge carrying VXLAN or a tunnel has less room than the 1500
+        // bytes a guest assumes, and the guest has no other way to learn it.
+        if msg.wants(option::MTU)
+            && let Some(mtu) = pool.mtu
+        {
+            reply.option_u16(option::MTU, mtu);
+        }
         if let Some(seconds) = lease {
             reply.option_u32(option::LEASE_TIME, seconds);
             // T1 and T2, the moments a client starts renewing and then
@@ -893,6 +900,26 @@ mod tests {
         // a client cannot use the address without them.
         assert!(option_of(&packet, option::SUBNET_MASK).is_some());
         assert!(option_of(&packet, option::LEASE_TIME).is_some());
+    }
+
+    #[test]
+    fn a_pool_with_an_mtu_hands_it_to_a_client_that_asks() {
+        let mut net = network(DhcpConfiguration::default());
+        net.pools[0].mtu = Some(1450);
+        let mut store = ipam();
+        store.reserve(&net.pools[0], mac(1), Some("m1"), None, 0).unwrap();
+        let handler = Handler::new(&net, "vmbr0", SERVER);
+
+        let mut msg = message(MessageKind::Discover, mac(1));
+        msg.parameter_list = vec![option::MTU];
+        let packet = handler.respond(&mut store, &msg, 0).response.unwrap().packet;
+        assert_eq!(option_of(&packet, option::MTU), Some(1450u16.to_be_bytes().to_vec()));
+
+        // A pool that does not set one leaves the client on its own default.
+        net.pools[0].mtu = None;
+        let handler = Handler::new(&net, "vmbr0", SERVER);
+        let packet = handler.respond(&mut store, &msg, 0).response.unwrap().packet;
+        assert_eq!(option_of(&packet, option::MTU), None);
     }
 
     #[test]

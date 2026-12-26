@@ -597,6 +597,12 @@ pub struct Volume {
     pub created: Option<i64>,
     pub notes: Option<String>,
     pub protected: bool,
+    /// Whether the storage has checked the volume reads back correctly.
+    /// Backups on a Proxmox Backup Server are the only ones that report it,
+    /// and only once a verification job has run.
+    pub verified: Option<bool>,
+    /// Whether the volume is encrypted at rest on the storage.
+    pub encrypted: bool,
 }
 
 /// A bridge machines can be attached to.

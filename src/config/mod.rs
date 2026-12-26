@@ -454,15 +454,13 @@ mod tests {
 
     #[test]
     fn reserved_ids_are_refused() {
-        let mut c = Config::default();
-        c.machines.id_range = [50, 200];
+        let c = Config { machines: MachineDefaults { id_range: [50, 200], ..Default::default() }, ..Default::default() };
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn masking_hides_every_secret() {
-        let mut c = Config::default();
-        c.token = "node-token".into();
+        let mut c = Config { token: "node-token".into(), ..Default::default() };
         c.hypervisor.proxmox.token_secret = "pve-secret".into();
         c.hypervisor.proxmox.password = "pve-password".into();
         let rendered = serde_yaml::to_string(&c.masked()).unwrap();
@@ -475,9 +473,11 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.yml");
-        let mut written = Config::default();
-        written.uuid = "7f1d2e1e-0000-4000-8000-000000000001".into();
-        written.remote = "https://panel.example.com".into();
+        let written = Config {
+            uuid: "7f1d2e1e-0000-4000-8000-000000000001".into(),
+            remote: "https://panel.example.com".into(),
+            ..Default::default()
+        };
         written.save(&path).unwrap();
         let read = Config::load(&path).unwrap();
         assert_eq!(read.uuid, written.uuid);

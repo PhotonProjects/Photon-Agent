@@ -171,19 +171,6 @@ impl Client {
         self.request(reqwest::Method::GET, path, &[]).await
     }
 
-    /// Reads a resource, turning "not found" into `None`.
-    ///
-    /// Proxmox is not consistent here: a missing machine is a 500 whose
-    /// message names it, while a missing storage is a 404. Both are folded
-    /// into `None` so callers do not have to know which is which.
-    pub async fn get_optional<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
-        match self.get::<T>(path).await {
-            Ok(v) => Ok(Some(v)),
-            Err(HypervisorError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Creates a resource or starts an operation.
     pub async fn post<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T> {
         self.request(reqwest::Method::POST, path, form).await

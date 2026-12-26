@@ -190,7 +190,7 @@ impl Ipam {
                 if pool.excluded().contains(&a) {
                     return Err(IpamError::Excluded { address: a });
                 }
-                if let Some(held) = self.bindings.iter().find(|b| b.address == a && b.mac != mac) {
+                if let Some(held) = self.holder_of(a).filter(|b| b.mac != mac) {
                     return Err(IpamError::AlreadyHeld {
                         address: a,
                         holder: held.machine.clone().unwrap_or_else(|| held.mac.to_string()),

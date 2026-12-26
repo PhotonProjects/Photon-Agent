@@ -69,10 +69,6 @@ impl PropString {
         self.get(key).and_then(|v| v.parse().ok())
     }
 
-    pub fn get_u8(&self, key: &str) -> Option<u8> {
-        self.get(key).and_then(|v| v.parse().ok())
-    }
-
     pub fn get_f32(&self, key: &str) -> Option<f32> {
         self.get(key).and_then(|v| v.parse().ok())
     }
@@ -115,11 +111,6 @@ impl PropString {
         self
     }
 
-    pub fn remove(&mut self, key: &str) -> &mut Self {
-        self.pairs.retain(|(k, _)| k != key);
-        self
-    }
-
     pub fn set_bare(&mut self, value: impl fmt::Display) -> &mut Self {
         self.bare = Some(value.to_string());
         self
@@ -129,9 +120,6 @@ impl PropString {
         self.pairs.iter().map(|(k, _)| k.as_str())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.bare.is_none() && self.pairs.is_empty()
-    }
 }
 
 impl fmt::Display for PropString {

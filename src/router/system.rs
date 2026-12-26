@@ -138,6 +138,28 @@ fn merge(base: &mut Value, patch: Value) {
 }
 
 #[derive(Deserialize)]
+pub struct Revoke {
+    /// The token's `jti`.
+    pub jti: String,
+    /// When the token would have expired anyway, so the agent can forget the
+    /// entry instead of remembering it for ever.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// Invalidates one console token.
+///
+/// Used when the Panel cancels a console it has already handed out — a user
+/// who closed the tab before connecting, a session an administrator ended.
+pub async fn post_revoke(Json(body): Json<Revoke>) -> ApiResult<Json<Value>> {
+    if body.jti.trim().is_empty() {
+        return Err(ApiError::bad_request("A token identifier must be given."));
+    }
+    jwt::revoke(&body.jti, body.expires_at);
+    Ok(Json(json!({ "revoked": true })))
+}
+
+#[derive(Deserialize)]
 pub struct Deauthorize {
     pub user: String,
 }

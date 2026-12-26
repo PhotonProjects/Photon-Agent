@@ -52,7 +52,9 @@ pub async fn handler(
         return ApiError::forbidden("This origin is not allowed to open a console.").into_response();
     }
 
-    let claims = match jwt::authorize(&query.token, config::get().token.as_bytes(), VIEW) {
+    // Spent as it is used: a console URL that is reused — out of a history
+    // file, out of a pasted link — opens nothing.
+    let claims = match jwt::authorize_once(&query.token, config::get().token.as_bytes(), VIEW) {
         Ok(claims) => claims,
         Err(e) => {
             tracing::debug!(machine = %machine, error = %e, "refused a console token");
@@ -153,7 +155,7 @@ async fn pump(browser: WebSocket, hypervisor: ConsoleStream) -> &'static str {
             // Everything the machine prints.
             outgoing = from_hypervisor.next() => match outgoing {
                 Some(Ok(Upstream::Binary(data))) => {
-                    if to_browser.send(Message::Binary(data.into())).await.is_err() {
+                    if to_browser.send(Message::Binary(data)).await.is_err() {
                         return "the browser stopped reading";
                     }
                 }

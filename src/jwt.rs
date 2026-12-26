@@ -120,8 +120,9 @@ pub fn decode<T: DeserializeOwned>(token: &str, secret: &[u8]) -> Result<(Regist
     Ok((registered, claims))
 }
 
-/// Signs a set of claims. The Panel is the usual issuer; this exists for the
-/// tests and for `photon-agent` tooling.
+/// Signs a set of claims. The agent only ever verifies tokens — the Panel
+/// issues them — so this exists to build them in the tests.
+#[cfg(test)]
 pub fn encode<T: Serialize>(claims: &T, secret: &[u8]) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("claims serialize"));
@@ -170,6 +171,32 @@ impl ConsoleClaims {
 ///   deauthorised, is refused;
 /// - the requested permission must be granted.
 pub fn authorize(token: &str, secret: &[u8], permission: &str) -> Result<ConsoleClaims, JwtError> {
+    authorize_full(token, secret, permission).map(|(_, claims)| claims)
+}
+
+/// Verifies a console token and spends it, so it opens one session and no
+/// more.
+///
+/// A console URL ends up in a browser's address bar, in a history file and
+/// sometimes in a chat message. Letting the same token open a second console
+/// would turn any of those into a lasting key to somebody else's machine.
+///
+/// A token with no identifier cannot be spent and is therefore refused here,
+/// even though [`authorize`] accepts one: a console is exactly the place
+/// where single use has to be enforceable.
+pub fn authorize_once(token: &str, secret: &[u8], permission: &str) -> Result<ConsoleClaims, JwtError> {
+    let (registered, claims) = authorize_full(token, secret, permission)?;
+    let jti = registered.jti.as_deref().ok_or_else(|| JwtError::Claims("jti is missing".into()))?;
+    consume_unique_id(jti, registered.exp)?;
+    Ok(claims)
+}
+
+/// The shared body of [`authorize`] and [`authorize_once`].
+fn authorize_full(
+    token: &str,
+    secret: &[u8],
+    permission: &str,
+) -> Result<(RegisteredClaims, ConsoleClaims), JwtError> {
     let (registered, claims): (RegisteredClaims, ConsoleClaims) = decode(token, secret)?;
 
     // A token with no issue time cannot be placed relative to the boot, and a
@@ -189,7 +216,7 @@ pub fn authorize(token: &str, secret: &[u8], permission: &str) -> Result<Console
     if !claims.allows(permission) {
         return Err(JwtError::MissingPermission(permission.to_string()));
     }
-    Ok(claims)
+    Ok((registered, claims))
 }
 
 // --- revocation ------------------------------------------------------------

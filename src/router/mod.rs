@@ -200,6 +200,7 @@ pub fn build(state: AppState) -> Router {
         .route("/api/diagnostics", get(system::get_diagnostics))
         .route("/api/update", post(system::post_update))
         .route("/api/deauthorize-user", post(system::post_deauthorize))
+        .route("/api/revoke-token", post(system::post_revoke))
         .route("/api/machines", get(machines::list_machines).post(machines::post_machine))
         .route("/api/backups", get(machines::list_backups))
         .route("/api/network/pools", get(network::get_pools))

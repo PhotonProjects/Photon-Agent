@@ -48,14 +48,6 @@ pub fn raw_u32(cfg: &RawConfig, key: &str) -> Option<u32> {
     raw_u64(cfg, key).map(|v| v.min(u32::MAX as u64) as u32)
 }
 
-pub fn raw_f32(cfg: &RawConfig, key: &str) -> Option<f32> {
-    match cfg.get(key)? {
-        serde_json::Value::Number(n) => n.as_f64().map(|f| f as f32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 pub fn raw_bool(cfg: &RawConfig, key: &str) -> Option<bool> {
     match cfg.get(key)? {
         serde_json::Value::Bool(b) => Some(*b),
@@ -180,8 +172,6 @@ pub struct Usage {
     pub total: Option<u64>,
     #[serde(default, deserialize_with = "de::opt_u64")]
     pub used: Option<u64>,
-    #[serde(default, deserialize_with = "de::opt_u64")]
-    pub free: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -249,8 +239,6 @@ pub struct Verification {
 #[derive(Debug, Clone, Deserialize)]
 pub struct NetworkEntry {
     pub iface: String,
-    #[serde(rename = "type", default)]
-    pub kind: Option<String>,
     #[serde(default, deserialize_with = "de::opt_bool")]
     pub active: Option<bool>,
     #[serde(default)]
@@ -272,9 +260,6 @@ pub struct NetworkEntry {
 /// `GET /nodes/{node}/tasks/{upid}/status`
 #[derive(Debug, Clone, Deserialize)]
 pub struct TaskStatus {
-    pub upid: String,
-    #[serde(default)]
-    pub node: Option<String>,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
     /// `running` or `stopped`.
@@ -316,10 +301,6 @@ pub struct VncProxy {
     pub ticket: String,
     #[serde(deserialize_with = "de::u64_value")]
     pub port: u64,
-    #[serde(default)]
-    pub user: Option<String>,
-    #[serde(default)]
-    pub cert: Option<String>,
 }
 
 /// `POST /nodes/{node}/qemu/{vmid}/spiceproxy`
@@ -331,8 +312,6 @@ pub struct SpiceProxy {
     pub tls_port: Option<u64>,
     #[serde(default)]
     pub host: Option<String>,
-    #[serde(rename = "proxy", default)]
-    pub proxy: Option<String>,
 }
 
 /// `GET /nodes/{node}/qemu/{vmid}/agent/network-get-interfaces`
