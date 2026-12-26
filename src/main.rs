@@ -16,6 +16,7 @@ mod config;
 mod hypervisor;
 mod jwt;
 mod logging;
+mod network;
 mod utils;
 
 /// Agent version from `Cargo.toml`, shown in the banner and sent in the user
