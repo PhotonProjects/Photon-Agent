@@ -99,14 +99,25 @@ pub async fn patch_machine(
     Ok(Json(json!(manager.reconfigure(&machine, &spec, &actor).await?)))
 }
 
+/// Options a deletion may carry in the query string rather than in a body.
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    pub keep_backups: bool,
+}
+
 pub async fn delete_machine(
     State(manager): State<Arc<Manager>>,
     Path(machine): Path<String>,
+    Query(query): Query<DeleteQuery>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    MaybeJson(options): MaybeJson<DeleteOptions>,
+    MaybeJson(mut options): MaybeJson<DeleteOptions>,
 ) -> ApiResult<Json<Value>> {
     let actor = actor(&headers, peer);
+    // Either form says to keep them; a client that sends no body at all still
+    // has a way to ask.
+    options.keep_backups |= query.keep_backups;
     manager.delete(&machine, &options, &actor).await?;
     Ok(Json(json!({ "deleted": true })))
 }

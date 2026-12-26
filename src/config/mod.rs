@@ -196,7 +196,6 @@ pub struct SystemConfiguration {
     /// Everything the agent owns lives under this directory.
     pub root_directory: String,
     pub log_directory: String,
-    pub tmp_directory: String,
     /// IANA timezone used when the agent renders dates for the Panel. Read
     /// from the host at boot when empty.
     pub timezone: String,
@@ -211,7 +210,6 @@ impl Default for SystemConfiguration {
         Self {
             root_directory: "/var/lib/photon-agent".into(),
             log_directory: "/var/log/photon-agent".into(),
-            tmp_directory: "/tmp/photon-agent".into(),
             timezone: String::new(),
             sync_interval: 60,
             stats_interval: 5,

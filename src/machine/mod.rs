@@ -66,6 +66,10 @@ pub struct Manager {
     states: RwLock<HashMap<String, MachineState>>,
     /// One lock per machine, created the first time it is touched.
     locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Permits for backup and restore jobs, which are the only work heavy
+    /// enough on a node's storage that running them all at once is worse than
+    /// queueing them (`backups.max_concurrent`).
+    backup_slots: tokio::sync::Semaphore,
 }
 
 impl Manager {
@@ -77,6 +81,11 @@ impl Manager {
             index: RwLock::new(HashMap::new()),
             states: RwLock::new(HashMap::new()),
             locks: std::sync::Mutex::new(HashMap::new()),
+            // `0` means no limit, as everywhere else in the configuration.
+            backup_slots: match crate::config::get().backups.max_concurrent {
+                0 => tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS),
+                n => tokio::sync::Semaphore::new(n),
+            },
         }
     }
 
@@ -251,6 +260,7 @@ impl Manager {
         let id = self.resolve(uuid).await?;
         let task = self.hypervisor.delete(&id, opts).await?;
         self.hypervisor.wait_for_task(&task).await?;
+        self.sweep_backups(&id, opts).await;
 
         if let Ok(mut index) = self.index.write() {
             index.remove(uuid);
@@ -265,6 +275,33 @@ impl Manager {
         }
         self.record(Activity::new("machine.deleted").machine(uuid).user(actor.user.clone()).from(actor.ip.clone()));
         Ok(())
+    }
+
+    /// Deletes the archives of a machine that has just been deleted, when
+    /// `backups.remove_on_machine_delete` says to and the request did not ask
+    /// for them to be kept.
+    ///
+    /// A failure here is logged rather than returned: the machine is already
+    /// gone, and telling the Panel the deletion failed would be worse than
+    /// leaving an archive behind. A protected archive is left alone, which is
+    /// what protecting it meant.
+    async fn sweep_backups(&self, id: &MachineId, opts: &DeleteOptions) {
+        if opts.keep_backups || !crate::config::get().backups.remove_on_machine_delete {
+            return;
+        }
+        let archives = match self.hypervisor.backups(Some(id.id)).await {
+            Ok(archives) => archives,
+            Err(e) => {
+                tracing::warn!(machine = %id, error = %e, "unable to list the backups of a deleted machine");
+                return;
+            }
+        };
+        for archive in archives.iter().filter(|a| !a.protected) {
+            match self.hypervisor.backup_delete(archive).await {
+                Ok(()) => tracing::info!(machine = %id, backup = %archive.id, "deleted a backup with its machine"),
+                Err(e) => tracing::warn!(machine = %id, backup = %archive.id, error = %e, "unable to delete a backup"),
+            }
+        }
     }
 
     /// Starts, stops, reboots or resets a machine.
@@ -464,6 +501,7 @@ impl Manager {
     /// Takes a backup and tells the Panel how it went.
     pub async fn backup_create(&self, uuid: &str, opts: &BackupOptions, actor: &Actor) -> Result<TaskRef> {
         let _guard = self.guard(uuid).await;
+        let _slot = self.backup_slot().await;
         let id = self.resolve(uuid).await?;
         let task = self.hypervisor.backup_create(&id, opts).await?;
         let result = self.hypervisor.wait_for_task(&task).await;
@@ -493,6 +531,16 @@ impl Manager {
         result.map(|_| task)
     }
 
+    /// Waits for a free backup slot. The permit is held for as long as the
+    /// job runs, so `backups.max_concurrent` bounds what the node's storage
+    /// is asked to do at once rather than how many requests arrive.
+    async fn backup_slot(&self) -> tokio::sync::SemaphorePermit<'_> {
+        if self.backup_slots.available_permits() == 0 {
+            tracing::debug!("waiting for a free backup slot");
+        }
+        self.backup_slots.acquire().await.expect("the backup semaphore is never closed")
+    }
+
     async fn latest_backup(&self, machine: u32) -> Option<Backup> {
         self.hypervisor.backups(Some(machine)).await.ok()?.into_iter().max_by_key(|b| b.created)
     }
@@ -515,6 +563,7 @@ impl Manager {
     /// Restores an archive over an existing machine.
     pub async fn backup_restore(&self, uuid: &str, opts: &RestoreOptions, actor: &Actor) -> Result<Machine> {
         let _guard = self.guard(uuid).await;
+        let _slot = self.backup_slot().await;
         let id = self.resolve(uuid).await?;
         let task = self.hypervisor.backup_restore(&id, opts).await?;
         let result = self.hypervisor.wait_for_task(&task).await;
