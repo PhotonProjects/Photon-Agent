@@ -19,6 +19,7 @@ mod logging;
 mod machine;
 mod network;
 mod remote;
+mod stats;
 mod utils;
 
 /// Agent version from `Cargo.toml`, shown in the banner and sent in the user
