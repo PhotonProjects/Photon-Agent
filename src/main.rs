@@ -16,6 +16,7 @@ mod config;
 mod hypervisor;
 mod jwt;
 mod logging;
+mod machine;
 mod network;
 mod remote;
 mod utils;

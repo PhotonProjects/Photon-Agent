@@ -99,6 +99,15 @@ impl HypervisorError {
     pub fn not_found(kind: &str, name: impl std::fmt::Display) -> Self {
         HypervisorError::NotFound(format!("the {kind} {name}"))
     }
+
+    /// Whether the hypervisor says the object is not there.
+    ///
+    /// Worth telling apart from any other failure: a machine that moved or
+    /// was deleted behind the agent's back is fixed by rereading the cluster,
+    /// not by retrying the same call against the same stale identifier.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, HypervisorError::NotFound(_)) || matches!(self, HypervisorError::Api { status: 404, .. })
+    }
 }
 
 #[cfg(test)]
