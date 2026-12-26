@@ -1,0 +1,4 @@
+# The agent only ever runs on Linux: shell scripts and the systemd unit must
+# keep LF endings even when the repository is checked out on Windows.
+* text=auto eol=lf
+*.png binary
