@@ -206,6 +206,35 @@ impl Driver {
     }
 }
 
+/// Where a container's root filesystem belongs when a restore does not say.
+///
+/// Proxmox falls back to a storage it calls `local` when a container is
+/// created without one named, and on a stock node that storage holds ISOs and
+/// archives rather than root filesystems, so the restore is refused before it
+/// starts. The volume the machine already has answers the question better;
+/// `fallback` is the configured one, for a machine that has no disk to read.
+fn container_storage(spec: &MachineSpec, fallback: &str) -> String {
+    spec.disks
+        .iter()
+        .find(|d| d.bus == DiskBus::RootFs)
+        .map(|d| d.storage.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Names an archive the way the endpoint that restores it expects.
+///
+/// A virtual machine is created from `archive`. A container is created from
+/// `ostemplate`, the same key a fresh one is unpacked from, with `restore` to
+/// say that the image is one of its own backups and not a distribution's root
+/// filesystem; sending `archive` there is refused outright.
+fn restore_params(kind: MachineKind, archive: &str) -> Params {
+    match kind {
+        MachineKind::Qemu => vec![p("archive", archive), p("force", 1)],
+        MachineKind::Container => vec![p("ostemplate", archive), p("restore", 1), p("force", 1)],
+    }
+}
+
 /// Signs in to a terminal session the way `termproxy` expects.
 ///
 /// A serial console says nothing at all until it has been told `user:ticket`.
@@ -624,10 +653,16 @@ impl Hypervisor for Driver {
 
         match &req.source {
             CreateSource::Restore { backup, storage } => {
-                params.push(p("archive", backup));
-                params.push(p("force", 1));
-                if let Some(s) = storage {
-                    params.push(p("storage", s));
+                // A container is restored through the same key it would be
+                // unpacked from, so whatever the spec named is replaced.
+                params.retain(|(k, _)| k != "ostemplate");
+                params.extend(restore_params(req.kind, backup));
+                match storage {
+                    Some(s) => params.push(p("storage", s)),
+                    None if req.kind == MachineKind::Container => {
+                        params.push(p("storage", container_storage(&req.spec, &cfg.machines.storage)));
+                    }
+                    None => {}
                 }
             }
             CreateSource::Image { volume } => {
@@ -1042,8 +1077,13 @@ impl Hypervisor for Driver {
         }
         let mut params =
             vec![p("vmid", id.id), p("archive", &opts.backup), p("force", 1), p("tags", self.tags_param(&id.uuid, &machine.tags))];
-        if let Some(storage) = &opts.storage {
-            params.push(p("storage", storage));
+        match &opts.storage {
+            Some(storage) => params.push(p("storage", storage)),
+            None if id.kind == MachineKind::Container => {
+                let fallback = config::get().machines.storage.clone();
+                params.push(p("storage", container_storage(&machine.spec, &fallback)));
+            }
+            None => {}
         }
         // Keeping the current interfaces matters when the archive came from
         // another node, whose bridges and addresses are not this node's.
@@ -1145,6 +1185,12 @@ impl Hypervisor for Driver {
     // --- tasks -------------------------------------------------------------
 
     async fn task_status(&self, t: &TaskRef) -> Result<TaskStatus> {
+        // Proxmox answers some calls with no task at all, because the work is
+        // over by then: turning a container into a template is one. There is
+        // nothing to poll and nothing went wrong.
+        if t.id.is_empty() {
+            return Ok(TaskStatus::finished(t.clone()));
+        }
         let s: model::TaskStatus = self
             .client
             .get(&format!("/nodes/{}/tasks/{}/status", segment(&t.node), segment(&t.id)))
@@ -1302,6 +1348,34 @@ mod tests {
         // And the copy ends up answering to its own identifier alone.
         let kept = d.without_identifiers(&tags, source);
         assert_eq!(d.tags_param("abc", &kept), "photon-staging;web;photon-abc");
+    }
+
+    #[test]
+    fn a_restored_container_goes_back_where_its_root_filesystem_was() {
+        let spec = MachineSpec {
+            disks: vec![
+                DiskSpec { bus: DiskBus::RootFs, storage: "photon-tmp".into(), ..Default::default() },
+                DiskSpec { bus: DiskBus::Mount, index: 0, storage: "local-lvm".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(container_storage(&spec, "local-lvm"), "photon-tmp");
+        // With nothing to read, the configured storage decides — never the
+        // one Proxmox would have picked.
+        assert_eq!(container_storage(&MachineSpec::default(), "local-lvm"), "local-lvm");
+    }
+
+    #[test]
+    fn a_container_is_restored_through_the_key_it_was_unpacked_from() {
+        let archive = "local:backup/vzdump-lxc-106-2026_12_26-19_48_00.tar.zst";
+        let vm = restore_params(MachineKind::Qemu, archive);
+        assert!(vm.iter().any(|(k, v)| k == "archive" && v == archive));
+        assert!(!vm.iter().any(|(k, _)| k == "restore"));
+
+        let ct = restore_params(MachineKind::Container, archive);
+        assert!(ct.iter().any(|(k, v)| k == "ostemplate" && v == archive));
+        assert!(ct.iter().any(|(k, v)| k == "restore" && v == "1"));
+        assert!(!ct.iter().any(|(k, _)| k == "archive"), "lxc refuses a parameter it has no schema for");
     }
 
     #[test]

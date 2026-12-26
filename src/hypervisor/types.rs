@@ -751,6 +751,16 @@ pub struct TaskStatus {
 }
 
 impl TaskStatus {
+    /// The status of work that was already over when it was reported.
+    ///
+    /// Not every operation runs long enough to be given an identifier — a
+    /// container becoming a template is done by the time the hypervisor
+    /// answers — and waiting on one of those must not look like a task that
+    /// has gone missing.
+    pub fn finished(task: TaskRef) -> Self {
+        Self { task, kind: String::new(), running: false, exit_status: Some("OK".into()), started: 0, ended: None }
+    }
+
     /// Whether the task finished successfully.
     pub fn succeeded(&self) -> bool {
         !self.running && self.failure().is_none()
@@ -982,6 +992,10 @@ mod tests {
         assert!(noisy.succeeded(), "a warning is not a failure");
         assert_eq!(noisy.failure(), None);
         assert_eq!(noisy.warning(), Some("WARNINGS: 1"));
+
+        // Work that was over before it was reported is not work in progress.
+        let done = TaskStatus::finished(TaskRef { id: String::new(), node: "pve".into() });
+        assert!(done.succeeded() && done.failure().is_none() && done.warning().is_none());
     }
 
     #[test]
