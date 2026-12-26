@@ -83,23 +83,30 @@ impl Driver {
         format!("{}-{}", self.tag_prefix, uuid.to_ascii_lowercase())
     }
 
-    /// Replaces whatever identifier tag a machine carries with its own.
+    /// Replaces the identifier tag a machine inherited with its own.
     ///
     /// Needed wherever Proxmox builds a machine out of another one and copies
-    /// its tags along with the rest.
-    async fn retag(&self, id: &MachineId) -> Result<()> {
+    /// its tags along with the rest. Only identifiers go: the tag the source
+    /// answered to, and anything else shaped like one. A tag an administrator
+    /// wrote under the same prefix is theirs and survives the copy.
+    async fn retag(&self, id: &MachineId, source: &str) -> Result<()> {
         let current = self.config_of(id).await?;
-        let prefix = format!("{}-", self.tag_prefix);
-        let kept: Vec<String> = raw_str(&current, "tags")
-            .unwrap_or_default()
-            .split([';', ','])
-            .map(str::trim)
-            .filter(|t| !t.is_empty() && !t.starts_with(&prefix))
-            .map(str::to_string)
-            .collect();
+        let kept = self.without_identifiers(&raw_str(&current, "tags").unwrap_or_default(), source);
         let params = vec![p("tags", self.tags_param(&id.uuid, &kept))];
         self.client.put::<serde_json::Value>(&format!("{}/config", self.base(id)), &params).await?;
         Ok(())
+    }
+
+    /// The tags of a machine with every Panel identifier taken out of them.
+    fn without_identifiers(&self, tags: &str, source: &str) -> Vec<String> {
+        let prefix = format!("{}-", self.tag_prefix);
+        let inherited = self.uuid_tag(source);
+        tags.split([';', ','])
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != inherited)
+            .filter(|t| !t.strip_prefix(&prefix).is_some_and(looks_like_uuid))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Reads the Panel identifier back out of a machine's tags.
@@ -196,6 +203,72 @@ impl Driver {
         let task: Option<String> = self.client.post(&format!("{}/status/start", self.base(id)), &Params::new()).await?;
         tracing::debug!(machine = %id, task = ?task, "started");
         Ok(())
+    }
+}
+
+/// Signs in to a terminal session the way `termproxy` expects.
+///
+/// A serial console says nothing at all until it has been told `user:ticket`.
+/// The browser cannot send that line — it never sees the ticket, which is the
+/// reason the console is proxied here — so the agent sends it, and swallows
+/// the `OK` that comes back rather than letting it print in the terminal.
+async fn terminal_login(stream: &mut ConsoleStream, endpoint: &ConsoleEndpoint) -> Result<()> {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let hello = format!("{}:{}\n", endpoint.user, endpoint.ticket);
+    stream.send(Message::Text(hello.into())).await.map_err(|e| HypervisorError::Transport(e.to_string()))?;
+    let answered = |text: &str| {
+        if text.trim() == "OK" {
+            Ok(())
+        } else {
+            Err(HypervisorError::Api { status: 502, message: format!("the terminal refused the session: {text}") })
+        }
+    };
+    match stream.next().await {
+        Some(Ok(Message::Text(answer))) => answered(answer.as_str()),
+        Some(Ok(Message::Binary(answer))) => answered(&String::from_utf8_lossy(&answer)),
+        Some(Ok(_)) => Ok(()),
+        Some(Err(e)) => Err(HypervisorError::Transport(e.to_string())),
+        None => Err(HypervisorError::Transport("the terminal closed the session at once".into())),
+    }
+}
+
+/// Fills in the hardware address of every interface the Panel sent without
+/// one, from the machine's current configuration.
+///
+/// An update rewrites an interface whole, and Proxmox hands out a fresh
+/// address to one that arrives without. The guest would see a new card:
+/// its DHCP reservation, its firewall rules and anything else keyed to the
+/// address would stop matching, which is never what "set the MTU to 1400"
+/// was meant to do. A Panel that does want a new address asks for one by
+/// sending it.
+fn keep_hardware_addresses(spec: &MachineSpec, current: &RawConfig, kind: MachineKind) -> MachineSpec {
+    let mut spec = spec.clone();
+    if spec.networks.iter().all(|n| n.mac.is_some()) {
+        return spec;
+    }
+    let existing = match kind {
+        MachineKind::Qemu => qemu::to_spec(current),
+        MachineKind::Container => lxc::to_spec(current),
+    };
+    for nic in spec.networks.iter_mut().filter(|n| n.mac.is_none()) {
+        nic.mac = existing.networks.iter().find(|e| e.index == nic.index).and_then(|e| e.mac);
+    }
+    spec
+}
+
+/// One container interface, as the host reads it off the veth pair.
+///
+/// The addresses come with their prefix length, which belongs to the
+/// configuration rather than to this answer: the Panel asked which addresses
+/// the guest ended up with.
+fn container_interface(entry: model::ContainerInterface) -> GuestInterface {
+    let address = |value: Option<String>| -> Option<std::net::IpAddr> { value?.split('/').next()?.trim().parse().ok() };
+    GuestInterface {
+        name: entry.name.unwrap_or_default(),
+        mac: entry.hwaddr.and_then(|m| m.parse().ok()),
+        addresses: [address(entry.inet), address(entry.inet6)].into_iter().flatten().collect(),
     }
 }
 
@@ -580,6 +653,7 @@ impl Hypervisor for Driver {
     async fn reconfigure(&self, id: &MachineId, spec: &MachineSpec) -> Result<()> {
         let cfg = config::get();
         let current = self.config_of(id).await?;
+        let spec = &keep_hardware_addresses(spec, &current, id.kind);
         let (mut params, mut removed) = match id.kind {
             MachineKind::Qemu => {
                 let seed = (spec.cloud_init.is_some()).then(|| cfg.machines.cloudinit_storage.clone());
@@ -688,7 +762,7 @@ impl Hypervisor for Driver {
         // to none of its own, and resolving that uuid would find two
         // machines. Rewritten as soon as the copy exists.
         self.wait_for(&task).await?;
-        self.retag(&copy).await?;
+        self.retag(&copy, &id.uuid).await?;
         Ok((copy, task))
     }
 
@@ -1019,6 +1093,7 @@ impl Hypervisor for Driver {
                     node: id.node.clone(),
                     url: proxy.host.clone().unwrap_or_else(|| endpoint.clone()),
                     ticket: String::new(),
+                    user: String::new(),
                     port: proxy.tls_port.unwrap_or(0) as u16,
                     password: proxy.password,
                 })
@@ -1044,6 +1119,7 @@ impl Hypervisor for Driver {
                     kind,
                     node: id.node.clone(),
                     url,
+                    user: proxy.user.unwrap_or_default(),
                     ticket: proxy.ticket,
                     port: proxy.port as u16,
                     password: None,
@@ -1059,7 +1135,11 @@ impl Hypervisor for Driver {
         if endpoint.kind == ConsoleKind::Spice {
             return Err(HypervisorError::Unsupported("proxying a SPICE console"));
         }
-        self.client.websocket(&endpoint.url).await
+        let mut stream = self.client.websocket(&endpoint.url).await?;
+        if endpoint.kind == ConsoleKind::Serial {
+            terminal_login(&mut stream, endpoint).await?;
+        }
+        Ok(stream)
     }
 
     // --- tasks -------------------------------------------------------------
@@ -1104,8 +1184,13 @@ impl Hypervisor for Driver {
     // --- guest agent -------------------------------------------------------
 
     async fn guest_interfaces(&self, id: &MachineId) -> Result<Vec<GuestInterface>> {
+        // A container has no guest agent, but it does not need one: its
+        // interfaces are veth pairs the host holds the other end of, and
+        // Proxmox reads the addresses off them itself.
         if id.kind == MachineKind::Container {
-            return Err(HypervisorError::Unsupported("the guest agent on a container"));
+            let found: Vec<model::ContainerInterface> =
+                self.client.get(&format!("{}/interfaces", self.base(id))).await?;
+            return Ok(found.into_iter().map(container_interface).collect());
         }
         let path = format!("{}/agent/network-get-interfaces", self.base(id));
         let answer: model::GuestInterfaces = self.client.get(&path).await?;
@@ -1203,6 +1288,81 @@ mod tests {
         // With nothing better, the prefixed tag is still the best guess: a
         // Panel is free to name its machines some other way.
         assert_eq!(d.uuid_from_tags("photon-staging;web").as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn a_copy_loses_the_identifiers_it_inherited_and_keeps_the_rest() {
+        let d = driver();
+        let source = "7f1d2e1e-0000-4000-8000-000000000001";
+        let stray = "7f1d2e1e-0000-4000-8000-000000000009";
+        let tags = format!("photon-staging;{};{};web", d.uuid_tag(source), d.uuid_tag(stray));
+        // The source's marker goes, and so does anything else shaped like an
+        // identifier; what an administrator wrote stays.
+        assert_eq!(d.without_identifiers(&tags, source), vec!["photon-staging".to_string(), "web".to_string()]);
+        // And the copy ends up answering to its own identifier alone.
+        let kept = d.without_identifiers(&tags, source);
+        assert_eq!(d.tags_param("abc", &kept), "photon-staging;web;photon-abc");
+    }
+
+    #[test]
+    fn an_update_that_leaves_out_an_address_keeps_the_one_the_guest_knows() {
+        let mut current = RawConfig::new();
+        current.insert("net0".into(), serde_json::json!("model=virtio,macaddr=BC:24:11:EA:C8:38,bridge=vmbr0"));
+        current.insert("net1".into(), serde_json::json!("model=e1000,macaddr=BC:24:11:4F:E7:34,bridge=vmbr0"));
+        let spec = MachineSpec {
+            networks: vec![
+                NicSpec { index: 0, bridge: "vmbr0".into(), mtu: Some(1400), ..Default::default() },
+                NicSpec {
+                    index: 1,
+                    bridge: "vmbr0".into(),
+                    mac: "BC:24:11:00:00:09".parse().ok(),
+                    ..Default::default()
+                },
+                NicSpec { index: 2, bridge: "vmbr0".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+
+        let kept = keep_hardware_addresses(&spec, &current, MachineKind::Qemu);
+        assert_eq!(kept.networks[0].mac.map(|m| m.to_string()).as_deref(), Some("BC:24:11:EA:C8:38"));
+        // One the Panel chose itself is left alone,
+        assert_eq!(kept.networks[1].mac.map(|m| m.to_string()).as_deref(), Some("BC:24:11:00:00:09"));
+        // and an interface that is new still gets its address from Proxmox.
+        assert!(kept.networks[2].mac.is_none());
+    }
+
+    #[test]
+    fn a_containers_addresses_are_read_without_their_prefix_length() {
+        let read = container_interface(model::ContainerInterface {
+            name: Some("eth0".into()),
+            hwaddr: Some("BC:24:11:39:E0:C3".into()),
+            inet: Some("192.168.23.50/24".into()),
+            inet6: Some("fe80::be24:11ff:fe39:e0c3/64".into()),
+        });
+        assert_eq!(read.name, "eth0");
+        assert!(read.mac.is_some());
+        assert_eq!(read.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(), [
+            "192.168.23.50",
+            "fe80::be24:11ff:fe39:e0c3"
+        ]);
+
+        // An interface that has not come up yet is still worth listing.
+        let bare = container_interface(model::ContainerInterface {
+            name: Some("eth1".into()),
+            hwaddr: None,
+            inet: None,
+            inet6: None,
+        });
+        assert_eq!(bare.name, "eth1");
+        assert!(bare.addresses.is_empty());
+    }
+
+    #[test]
+    fn a_description_loses_the_newline_proxmox_keeps_at_the_end() {
+        assert_eq!(model::text(Some("a note\n".into())).as_deref(), Some("a note"));
+        assert_eq!(model::text(Some("two\nlines\n".into())).as_deref(), Some("two\nlines"));
+        assert_eq!(model::text(Some("\n".into())), None);
+        assert_eq!(model::text(None), None);
     }
 
     #[test]

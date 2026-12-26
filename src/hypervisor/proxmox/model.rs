@@ -36,6 +36,15 @@ pub fn raw_str(cfg: &RawConfig, key: &str) -> Option<String> {
     }
 }
 
+/// A free text field as the Panel should see it.
+///
+/// Proxmox keeps descriptions with a newline of its own at the end, which the
+/// Panel never wrote and would show as an empty last line.
+pub fn text(value: Option<String>) -> Option<String> {
+    let value = value?;
+    Some(value.trim_end_matches(['\r', '\n']).to_string()).filter(|v| !v.is_empty())
+}
+
 pub fn raw_u64(cfg: &RawConfig, key: &str) -> Option<u64> {
     match cfg.get(key)? {
         serde_json::Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
@@ -305,6 +314,10 @@ pub struct VncProxy {
     pub ticket: String,
     #[serde(deserialize_with = "de::u64_value")]
     pub port: u64,
+    /// Identity the ticket was issued to, which a terminal session expects
+    /// to be told before it will say anything.
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 /// `POST /nodes/{node}/qemu/{vmid}/spiceproxy`
@@ -339,6 +352,22 @@ pub struct GuestInterfaceEntry {
 pub struct GuestAddress {
     #[serde(rename = "ip-address", default)]
     pub address: Option<String>,
+}
+
+/// `GET /nodes/{node}/lxc/{vmid}/interfaces`
+///
+/// A container needs no guest agent for this: the host can read the veth
+/// pair's other end itself, and answers with the addresses in CIDR form.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContainerInterface {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub hwaddr: Option<String>,
+    #[serde(default)]
+    pub inet: Option<String>,
+    #[serde(default)]
+    pub inet6: Option<String>,
 }
 
 /// Deserializers that accept the several shapes Proxmox uses for one value.

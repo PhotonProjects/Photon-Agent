@@ -296,7 +296,8 @@ holds the node token and the hypervisor credentials.
   `template`, `migrate`, `disks/{slot}/resize`, `disks/{slot}/move`.
 - Snapshots: `GET|POST /api/machines/{machine}/snapshots`,
   `DELETE …/snapshots/{snapshot}`, `POST …/snapshots/{snapshot}/rollback`.
-- Backups: `GET /api/backups`, `GET|POST /api/machines/{machine}/backups`,
+- Backups: `GET /api/backups`, `DELETE /api/backups/{backup}` (for an archive
+  whose machine is gone), `GET|POST /api/machines/{machine}/backups`,
   `DELETE …/backups/{backup}`, `POST …/backups/{backup}/restore`,
   `POST …/backups/{backup}/protect`.
 - Network: `GET /api/network/pools`,

@@ -394,3 +394,28 @@ pub async fn list_backups(
 ) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "data": manager.backups(query.machine.as_deref()).await? })))
 }
+
+/// Deletes an archive by its own identifier, machine or no machine.
+///
+/// An archive kept when its machine was deleted belongs to no machine any
+/// more, so the route under one cannot reach it; this is how the Panel
+/// clears what it decided to keep.
+pub async fn delete_any_backup(
+    State(manager): State<Arc<Manager>>,
+    Path(backup): Path<String>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+) -> ApiResult<Json<Value>> {
+    let found = manager
+        .backups(None)
+        .await?
+        .into_iter()
+        .find(|b| b.id == backup)
+        .ok_or_else(|| ApiError::not_found("No such backup is held on this node."))?;
+    if found.protected {
+        return Err(ApiError::conflict("This backup is protected and cannot be deleted."));
+    }
+    let actor = actor(&headers, peer);
+    manager.backup_delete(&found, &actor).await?;
+    Ok(Json(json!({ "deleted": true })))
+}

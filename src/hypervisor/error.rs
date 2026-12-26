@@ -125,6 +125,21 @@ impl HypervisorError {
         if lower.contains("can't lock") || lower.contains("got lock request timeout") || lower.contains("locked") {
             return Some(HypervisorError::Busy { what: "the machine".into(), reason: text.to_string() });
         }
+        // A refusal the state causes rather than the request: the same call
+        // works once the machine is stopped, the template is a machine again
+        // or the name is free, so the Panel is told to try again rather than
+        // that the node is broken. Either the sentence is one of the few
+        // Proxmox always words the same way, or it refuses something and
+        // names the state in the same breath — "cannot move volumes of a
+        // running container". A refusal alone is not enough: "unable to open
+        // /dev/…" is a node's problem, not a moment's.
+        const NAMED: [&str; 4] = ["you can't", "already exists", "already used", "protection mode enabled"];
+        const REFUSES: [&str; 4] = ["can't ", "cannot ", "unable to", "not possible"];
+        const STATE: [&str; 4] = ["running", "is a template", "has snapshots", "protection"];
+        let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        if says(&NAMED) || (says(&REFUSES) && says(&STATE)) {
+            return Some(HypervisorError::Conflict(text.to_string()));
+        }
         None
     }
 
@@ -175,6 +190,34 @@ mod tests {
         let e = HypervisorError::task("UPID:pve:1::qmstart:104:", "start failed: QEMU exited with code 1");
         assert_eq!(e.status(), 502);
         assert!(matches!(e, HypervisorError::Task { .. }));
+    }
+
+    #[test]
+    fn a_refusal_the_state_causes_is_a_conflict() {
+        // Each of these is answered differently once the machine is stopped,
+        // unprotected, or the name is free, so the Panel is told to retry
+        // later rather than that the node is broken.
+        for reason in [
+            "you can't convert a VM to template if VM is running",
+            "snapshot name 'dup' already used",
+            "unable to create snapshot 'nightly' - snapshot already exists",
+            "can't remove VM 104 - protection mode enabled",
+            "cannot move volumes of a running container",
+        ] {
+            let e = HypervisorError::task("UPID:pve:1::qmtemplate:104:", reason);
+            assert_eq!(e.status(), 409, "{reason}");
+            assert_eq!(e.to_string(), reason);
+        }
+
+        // A lock still reads as busy: that one is worth retrying by itself.
+        let e = HypervisorError::task("UPID:pve:1::qmsnapshot:104:", "VM is locked (backup)");
+        assert!(e.is_transient());
+
+        // A node's own trouble is not the Panel's to retry, however it is
+        // worded, and neither is a guest that simply has nothing to say.
+        for reason in ["unable to open '/dev/sdb' - Permission denied", "unable to find a serial interface"] {
+            assert!(HypervisorError::classify(reason).is_none(), "{reason}");
+        }
     }
 
     #[test]

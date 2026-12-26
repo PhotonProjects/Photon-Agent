@@ -713,6 +713,8 @@ pub struct ConsoleEndpoint {
     pub url: String,
     /// Credential the hypervisor expects on that socket.
     pub ticket: String,
+    /// Identity the ticket belongs to, for a protocol that asks for both.
+    pub user: String,
     pub port: u16,
     /// Session password, when the protocol uses one of its own.
     pub password: Option<String>,

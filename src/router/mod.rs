@@ -203,6 +203,7 @@ pub fn build(state: AppState) -> Router {
         .route("/api/revoke-token", post(system::post_revoke))
         .route("/api/machines", get(machines::list_machines).post(machines::post_machine))
         .route("/api/backups", get(machines::list_backups))
+        .route("/api/backups/{backup}", delete(machines::delete_any_backup))
         .route("/api/network/pools", get(network::get_pools))
         .route("/api/network/bindings", get(network::get_bindings).post(network::post_binding))
         .route("/api/network/bindings/{mac}", delete(network::delete_binding))
