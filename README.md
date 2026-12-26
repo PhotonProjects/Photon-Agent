@@ -1,0 +1,433 @@
+<br>
+<p align="center">
+  <img src="https://cdn.photonpanel.dev/logos/daemon.png" alt="Photon Agent logo" width="400">
+</p>
+<br>
+
+Photon Agent is the hypervisor control plane of **Photon Panel**. It is
+installed next to a hypervisor — Proxmox VE today — and gives the Panel one
+API to create, configure, power, snapshot, back up and watch virtual machines
+and containers, with a console and a DHCP server for the addresses it hands
+out.
+
+It is written in **Rust** (tokio, axum, rustls). The agent is meant to be
+unnoticeable on a node whose memory and CPU belong to the guests: a single
+static binary, no runtime to install, no database, no OpenSSL.
+
+The hypervisor is reached behind a `Hypervisor` trait. Nothing above the
+driver knows which one is in use, so a second hypervisor is a new module and
+a variant in the `driver` setting, not a rewrite.
+
+## Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Command line](#command-line)
+- [Configuration](#configuration)
+- [API](#api)
+- [Security](#security)
+- [Performance](#performance)
+- [Comparison with other agents](#comparison-with-other-agents)
+- [Development and tests](#development-and-tests)
+- [Releases](#releases)
+
+## Features
+
+| Area | Details |
+|---|---|
+| Machines | Virtual machines (QEMU/KVM) and containers (LXC) behind one model. Creation from blank, from an ISO, from a container template, by cloning a template or by restoring a backup. Reconfiguration, deletion, suspension, protection. A machine is tied to its Panel identifier by a tag, so the node can be rediscovered after the local index is lost. |
+| Processor | Core and socket layout, CPU model (`host` or a named model such as `x86-64-v2-AES` that keeps live migration possible), individual flags (`+aes`, `-pcid`), hard limit in fractional cores, relative weight, affinity to host cores, NUMA. |
+| Memory | Size, ballooning floor, shares, and the huge pages a latency-sensitive guest wants. |
+| Disks | IDE, SATA, SCSI, VirtIO and container mount points. Storage, size, format, cache mode, discard/TRIM, SSD emulation, I/O thread, read-only, per-disk read and write limits in bytes and in IOPS, and whether the disk is part of backups. Disks can be resized and moved to another storage without downtime. |
+| Network | Interface model, bridge, VLAN tag, MAC, firewall, rate limit, MTU, multiqueue. Container interfaces are addressed directly, virtual machines through cloud-init. |
+| Boot | Boot order by slot, SeaBIOS or UEFI, `q35` or `i440fx`, secure boot, and a virtual TPM for the Windows releases that insist on one. |
+| Cloud-init | User, hashed password, SSH keys, host name, nameservers, search domain, per-interface addressing, package upgrade on first boot. Raw `user-data`, `vendor-data` and `network-config` documents are written to a snippet storage and referenced with `cicustom`; they are rewritten when the machine is reconfigured and removed with the machine. |
+| Power | start / shutdown / stop / reboot / reset / pause / resume / suspend, one lock per machine. A desired state recorded by the Panel is reconciled on every pass, so a machine that was meant to run is started again after the node reboots. |
+| Snapshots | Taken with or without the memory of a running guest, listed as the tree they form, rolled back and deleted. |
+| Backups | vzdump in `snapshot`, `suspend` or `stop` mode, zstd/lzo/gzip, bandwidth limit, retention left to the storage. A Proxmox Backup Server is just a storage here: its archives are listed with what it knows about them, whether verification passed and whether they are encrypted at rest. Backups can be protected from retention, restored over an existing machine or into a new one, and deleted. |
+| Console | VNC, serial and SPICE. The agent proxies the websocket itself, so the hypervisor's ticket, API token and address never reach the browser. `noVNC` and `xterm.js` work unchanged. Tokens are single use. |
+| Statistics | One collector polls `/cluster/resources`, which returns every machine of the cluster with its live usage in a single call, and fans the result out to every reader. Two minutes of history are kept in memory for the Panel's graphs. |
+| Network / IPAM | Address pools per bridge with ranges, exclusions, gateway, DNS, domain, VLAN and MTU. Addresses are bound to a machine when it is created and freed when it is deleted. |
+| DHCP | A DHCPv4 server (RFC 2131/2132) that answers only on the bridges a pool names, with one socket per bridge. It can hand out only what the Panel allocated, or lend from a range. Allowlist and denylist by MAC or by machine. Leases survive a restart. |
+| Node | Nodes, storages, volumes, bridges and the CPU models the host supports are reported to the Panel, along with the node's own load, memory, disk and uptime. |
+| TLS | HTTPS with your own certificates, reloaded without a restart, or automatic certificates through ACME / Let's Encrypt (`--auto-tls`) renewed in the background. |
+
+## Installation
+
+### Requirements
+
+- A Proxmox VE 7 or 8 node. The agent is installed **on the node**, next to
+  the API it drives.
+- Linux x86_64 or aarch64 with glibc 2.28 or newer, which every Proxmox
+  release still supported satisfies. Alpine (musl) is not covered by the
+  release binaries.
+- Root, or a user that may read `/etc/pve/pve-root-ca.pem` and write the
+  snippet storage when raw cloud-init documents are used.
+- `ca-certificates`, for HTTPS to the Panel and to Let's Encrypt.
+- Port 8090/tcp open (see [Firewall](#firewall)), and 67/udp when the DHCP
+  server is enabled.
+
+### Install a release
+
+Each [release](https://github.com/PhotonProjects/Photon-Agent/releases)
+provides a single binary per architecture:
+
+```bash
+ARCH=$([ "$(uname -m)" = "x86_64" ] && echo amd64 || echo arm64)
+sudo curl -fL -o /usr/local/bin/photon-agent \
+  "https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/photon-agent_linux_${ARCH}"
+sudo chmod 0755 /usr/local/bin/photon-agent
+photon-agent version
+```
+
+To verify the download, compare it with the release's `SHA256SUMS`:
+
+```bash
+cd /usr/local/bin
+curl -fsSL https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/SHA256SUMS \
+  | grep "photon-agent_linux_${ARCH}$" | sed "s/photon-agent_linux_${ARCH}/photon-agent/" | sha256sum --check
+```
+
+Releases also contain `photon-agent_<version>_linux_<arch>.tar.gz` archives
+with the binary, the license, this README and the systemd unit. To update,
+download the new binary the same way and restart the service.
+
+### Build from source
+
+Building needs Rust 1.89 or newer and a C toolchain (`gcc` or `clang`): ring,
+which provides the TLS primitives, compiles some C and assembly.
+
+```bash
+apt install -y build-essential curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+```
+
+Then, from the repository:
+
+```bash
+cargo build --release
+sudo install -m 0755 target/release/photon-agent /usr/local/bin/photon-agent
+```
+
+The release profile enables fat LTO and `codegen-units = 1`, and strips
+symbols. The C toolchain is only needed to build: the binary needs no system
+library besides the C library. A binary built this way requires the glibc of
+the machine that built it, or newer; release binaries are linked against
+glibc 2.28 instead (see [Releases](#releases)).
+
+### Hypervisor credentials
+
+Give the agent an API token rather than a password: a token cannot open a web
+session and its privileges can be narrowed per path. On the node:
+
+```bash
+pveum user add photon@pve
+pveum aclmod / --users photon@pve --roles PVEAdmin
+pveum user token add photon@pve agent --privsep 0
+```
+
+The command prints the secret once. Put both halves in the configuration:
+
+```bash
+sudo photon-agent config set hypervisor.proxmox.token_id 'photon@pve!agent'
+sudo photon-agent config set hypervisor.proxmox.token_secret '<secret>'
+```
+
+`PVEAdmin` is a starting point, not a recommendation: narrow it to the
+storages, pools and nodes the Panel is meant to touch.
+
+The API certificate of a fresh node is issued by the cluster's own CA, which
+no public root store knows. The agent checks, in this order, the
+`fingerprint` when one is set, then `ca_file` when the file exists —
+`/etc/pve/pve-root-ca.pem` is there on every node, so the default needs no
+configuration — then the system root store. `insecure` turns all of it off and
+is only meant for a throwaway lab.
+
+### Node configuration
+
+Create the node in the Panel, then fetch its configuration:
+
+```bash
+sudo photon-agent configure --panel https://panel.example.com --token <API key> --node <id>
+```
+
+You can also write a default file and edit it:
+
+```bash
+sudo photon-agent config init
+sudo photon-agent config edit
+```
+
+### Automatic TLS
+
+```bash
+sudo photon-agent --auto-tls --tls-hostname node.example.com [--acme-email admin@example.com]
+```
+
+Port 80 must be reachable from the internet while a certificate is issued or
+renewed. A temporary HTTP listener answers the HTTP-01 challenge, then stops.
+The certificate is cached in `<root_directory>/certificates/<hostname>.crt`
+and its key beside it, both written with mode `0600`, and it is renewed
+once less than a third of its lifetime remains. Use `--acme-directory` for
+another ACME authority, such as the Let's Encrypt staging environment.
+
+### systemd service
+
+```bash
+sudo cp contrib/photon-agent.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now photon-agent
+```
+
+### Firewall
+
+Browsers connect to the agent directly for the console websocket, so the API
+port has to be open to them, not only to the Panel:
+
+```bash
+sudo ufw allow 8090/tcp   # API, console and event websockets (api.port)
+```
+
+When the DHCP server is enabled it needs 67/udp on the bridges its pools name.
+It binds each bridge separately and never answers on another interface.
+
+If the port is open and the console still does not connect, the agent logs
+`refused a console from an origin that is not allowed`: the address in the
+browser must match `remote` (scheme, host and port), or be added to
+`allowed_origins`.
+
+## Command line
+
+```
+photon-agent [OPTIONS] [COMMAND]
+
+Commands:
+  run          Start the agent (default)
+  configure    Fetch this node's configuration from the Panel
+  config       Inspect and edit the configuration
+  status       Status of the running agent and its machines
+  diagnostics  Check the configuration and the hypervisor without starting
+  version      Version information
+
+Global options:
+  -c, --config <FILE>              Configuration file [default: /etc/photon/agent.yml] [env: PHOTON_AGENT_CONFIG]
+      --debug                      Debug logging
+      --ignore-certificate-errors  Accept invalid TLS certificates from the Panel
+      --auto-tls                   Automatic TLS certificate (ACME)
+      --tls-hostname <HOSTNAME>    Public hostname of the node, for --auto-tls
+      --acme-email <EMAIL>         Contact of the ACME account
+      --acme-directory <URL>       ACME directory [default: Let's Encrypt]
+```
+
+Examples:
+
+```bash
+photon-agent config show                     # configuration, secrets masked
+photon-agent config show --reveal --format json
+photon-agent config get api.port
+photon-agent config set hypervisor.proxmox.cluster_wide true
+photon-agent config validate
+photon-agent config edit                     # open $EDITOR, then validate
+photon-agent config init                     # write a default configuration
+photon-agent config path
+
+photon-agent status                          # agent status and machine table
+photon-agent diagnostics                     # configuration and hypervisor checks
+```
+
+Logs are written to `<log_directory>/agent.log`, which defaults to
+`/var/log/photon-agent/agent.log`. Set the level with `PHOTON_LOG` (or
+`RUST_LOG`), for example `PHOTON_LOG=photon_agent=trace`.
+
+## Configuration
+
+`agent.yml` lives in `/etc/photon/agent.yml`, is written with mode `0600` and
+holds the node token and the hypervisor credentials.
+
+| Key | Default | Purpose |
+|---|---|---|
+| `uuid`, `token_id`, `token` | empty | Identity of this node on the Panel. The token also signs the short-lived console tokens. |
+| `remote` | empty | Base URL of the Panel. Its origin may always open a console. |
+| `remote_timeout` | `30` | Seconds one call to the Panel may take before it is retried. |
+| `api.host`, `api.port` | `0.0.0.0`, `8090` | Listener of the agent's own API. |
+| `api.ssl.enabled`, `api.ssl.cert`, `api.ssl.key` | off | HTTPS with your own certificate. Managed by ACME with `--auto-tls`. |
+| `api.worker_threads` | `0` | Tokio worker threads; `0` picks between 2 and 4. |
+| `api.trusted_proxies` | empty | Proxies allowed to set `X-Forwarded-For`. |
+| `api.request_body_limit` | `4 MiB` | Largest JSON body accepted. |
+| `system.root_directory` | `/var/lib/photon-agent` | Everything the agent owns, including the leases and the ACME cache. |
+| `system.log_directory` | `/var/log/photon-agent` | |
+| `system.sync_interval` | `60` | Seconds between two reconciliations with the hypervisor. |
+| `system.stats_interval` | `5` | Seconds between two metric collections. |
+| `hypervisor.driver` | `proxmox` | Which hypervisor to drive. |
+| `hypervisor.proxmox.endpoint` | `https://127.0.0.1:8006` | The API already listening on the node. |
+| `hypervisor.proxmox.node` | host name | Name of this node as the cluster knows it. |
+| `hypervisor.proxmox.token_id`, `token_secret` | empty | API token, `user@realm!tokenid`. |
+| `hypervisor.proxmox.username`, `password` | empty | Used when no token is set; the agent opens a ticket and refreshes it. |
+| `hypervisor.proxmox.ca_file` | `/etc/pve/pve-root-ca.pem` | Bundle the API certificate must chain to. |
+| `hypervisor.proxmox.fingerprint` | empty | SHA-256 of the API certificate, checked instead of any chain. |
+| `hypervisor.proxmox.cluster_wide` | `false` | Manage every node of the cluster rather than only the local one. |
+| `hypervisor.timeout`, `task_poll_interval`, `task_timeout` | `30`, `1000 ms`, `86400` | One API call, the poll interval of a running task, and how long a task may run before it is reported stuck. |
+| `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100. |
+| `machines.storage`, `cloudinit_storage`, `bridge` | `local-lvm`, same, `vmbr0` | Defaults when a request names none. |
+| `machines.tag_prefix` | `photon` | Prefix of the tag that ties a machine to its Panel identifier. |
+| `machines.max_console_connections` | `4` | Console websockets open at once per machine. |
+| `machines.shutdown_timeout` | `180` | Seconds a graceful shutdown is given. |
+| `backups.storage`, `mode`, `compression` | `local`, `snapshot`, `zstd` | Defaults of a backup job. A PBS is a storage of type `pbs` here. |
+| `backups.bandwidth_limit`, `max_concurrent` | `0`, `2` | Write speed in KiB/s and parallel jobs. |
+| `backups.remove_on_machine_delete` | `false` | Deletes the backups with the machine unless the Panel passes `?keep_backups=true`. |
+| `network.dhcp.enabled`, `policy` | `false`, `allocated` | `allocated` answers only clients the Panel gave an address; `dynamic` also lends from the ranges. |
+| `network.dhcp.allowlist`, `denylist` | empty | By MAC or by machine identifier. |
+| `network.pools` | empty | Pools per bridge: subnet, ranges, exclusions, gateway, DNS, domain, VLAN, MTU, lease time. |
+| `allowed_origins` | empty | Extra browser origins allowed to open a console. `*` allows any. |
+| `ignore_panel_config_updates` | `false` | Ignores configuration pushed through `POST /api/update`. |
+
+## API
+
+- System and node: `GET /api/system`, `/api/system/utilization`,
+  `/api/system/history`, `/api/diagnostics`, `POST /api/update`,
+  `POST /api/deauthorize-user`, `POST /api/revoke-token`.
+- Inventory: `GET /api/nodes`, `/api/nodes/{node}/status`,
+  `/api/nodes/{node}/storages`,
+  `/api/nodes/{node}/storages/{storage}/volumes`,
+  `/api/nodes/{node}/bridges`, `/api/nodes/{node}/cpu-models`.
+- Machines: `GET|POST /api/machines`, and under `/api/machines/{machine}`:
+  `GET`, `PATCH`, `DELETE`, `power`, `stats`, `interfaces`, `clone`,
+  `template`, `migrate`, `disks/{slot}/resize`, `disks/{slot}/move`.
+- Snapshots: `GET|POST /api/machines/{machine}/snapshots`,
+  `DELETE …/snapshots/{snapshot}`, `POST …/snapshots/{snapshot}/rollback`.
+- Backups: `GET /api/backups`, `GET|POST /api/machines/{machine}/backups`,
+  `DELETE …/backups/{backup}`, `POST …/backups/{backup}/restore`,
+  `POST …/backups/{backup}/protect`.
+- Network: `GET /api/network/pools`,
+  `GET|POST /api/network/bindings`, `DELETE /api/network/bindings/{mac}`.
+- Websockets: `GET /api/machines/{machine}/console?token=…&kind=vnc|serial|spice`
+  (binary, proxied to the hypervisor) and `GET /api/machines/{machine}/ws`
+  (JSON: live statistics pushed as they are collected, and power actions sent
+  back).
+
+Every `/api/*` route except the two websockets requires
+`Authorization: Bearer <token>`, the node token, compared in constant time.
+In the other direction, the agent authenticates to the Panel with
+`Bearer <token_id>.<token>`.
+
+## Security
+
+- **The hypervisor's credentials never leave the node.** The Panel and the
+  browser talk to the agent; the agent talks to the hypervisor. A console
+  websocket is proxied byte for byte rather than redirected, so the ticket and
+  the API token stay here.
+- **API certificate**: pinned by SHA-256 fingerprint, or chained to the
+  cluster CA, or chained to the system store — in that order. Verification is
+  never silently skipped.
+- **JWT**:
+  - Only HS256 is accepted, and `exp`/`nbf` are checked.
+  - A console token is single use: its `jti` is remembered until it would have
+    expired, so a URL out of a history file or a proxy log opens nothing.
+  - A token is valid for one machine and carries its own permissions.
+  - Tokens can be revoked by `jti` (`/api/revoke-token`), and
+    `/api/deauthorize-user` refuses every token issued to a user up to that
+    moment.
+  - Tokens issued before the agent started are refused, because revocations do
+    not survive a restart.
+  - The event websocket rechecks its token every minute and closes the
+    connection 30 seconds after it stops being valid.
+- **Origins**: a console is refused before the token is read when the browser's
+  origin is neither the Panel's nor in `allowed_origins`.
+- **DHCP**: the server binds each bridge separately (`SO_BINDTODEVICE`) and
+  never answers on an interface no pool names. In the default policy it only
+  confirms addresses the Panel allocated.
+- **Configuration**: written atomically with mode `0600`. Secrets are masked in
+  `config show`, in diagnostics and in logs.
+- **Destructive operations** refuse a protected machine, and refuse a machine
+  that is running, unless the request is explicit about it.
+
+## Performance
+
+- The tokio runtime uses 2–4 worker threads by default. The agent spends its
+  time waiting on the hypervisor's API, not on CPU.
+- Live statistics come from one `/cluster/resources` call per interval, which
+  returns every machine at once, rather than one call per machine. Readers are
+  fanned out from a single collector, so ten open consoles cost the same as
+  one.
+- The system allocator is tuned: glibc gets 2 arenas instead of 8 per core,
+  and freed memory is returned to the OS every 2 minutes. mimalloc is
+  available with `--features mimalloc`, at about 10 MiB of extra RSS at idle.
+- TLS uses rustls/ring; there is no OpenSSL, and no system library beyond the
+  C library is needed at runtime.
+- The release profile uses fat LTO, one codegen unit and stripped symbols.
+
+## Comparison with other agents
+
+The agent that Photon Agent is meant to replace is FeatherPanel's
+[FeatherTail](https://github.com/MythicalLTD/FeatherTail). The difference that
+matters is not a number in a table:
+
+| | Photon Agent | Typical PHP or Node agent |
+|---|---|---|
+| Runtime on the node | none, one static binary | an interpreter and its extensions |
+| Hypervisor credentials | stay on the node | often proxied or stored by the panel |
+| Console | proxied by the agent, ticket never exposed | usually a redirect to the hypervisor |
+| Second hypervisor | a module behind a trait | usually a fork of the request layer |
+
+No measured comparison is published here yet. The Daemon's figures were taken
+with a benchmark that runs all of the daemons side by side under the same
+load; the equivalent for an agent needs a hypervisor to point them at, and
+that harness is not written. Numbers will be added when they have actually
+been measured rather than estimated.
+
+## Development and tests
+
+```bash
+cargo test                  # unit tests
+cargo clippy --all-targets  # the release build refuses a warning
+cargo fmt
+```
+
+The tests cover the parts that are worth being sure about without a
+hypervisor in front of them: the property-string codec Proxmox configurations
+are written in, the translation between the neutral machine model and QEMU or
+LXC parameters, the DHCP packet codec and the server's decisions, the IPAM
+allocator, JWT verification and revocation, the configuration (validation,
+masking, dotted paths, round trips) and the reconcile loop's decisions.
+
+Cross-compiling to the architectures a release ships is done with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+
+```bash
+cargo zigbuild --target x86_64-unknown-linux-gnu.2.28
+```
+
+## Releases
+
+Pushing a version tag publishes a release: the
+[Release workflow](.github/workflows/release.yml) checks the formatting, the
+lints and the tests, builds the amd64 and arm64 binaries against glibc 2.28,
+and attaches them to a GitHub release with their checksums.
+
+```bash
+# after setting the new version in Cargo.toml
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The tag must match the version in `Cargo.toml`. To build the same files
+locally (zig and cargo-zigbuild installed):
+
+```bash
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28
+cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.28
+contrib/package-release.sh v0.2.0 dist
+```
+
+## License
+
+AGPL-3.0, see [LICENSE](LICENSE).
+
+## Notice
+
+<div align="center">
+  <img src="https://cdn.photonpanel.dev/notice/dark-fox-no-ai-notice-transparent.png" alt="No AI Notice" width="600">
+  <p><a href="https://eniko.itch.io/cute-fox-no-ai-notice" target="_blank"><strong>No AI Notice</strong></a> by Kitsune Games Team</p>
+
+</div>

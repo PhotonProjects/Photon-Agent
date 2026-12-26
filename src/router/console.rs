@@ -73,6 +73,16 @@ pub async fn handler(
         Err(e) => return e.into_response(),
     };
 
+    // Taken before the hypervisor is asked for anything: a machine whose
+    // consoles are all open must not cost it a ticket per refused attempt.
+    let slot = match ConsoleSlot::take(&machine) {
+        Some(slot) => slot,
+        None => {
+            tracing::warn!(machine = %machine, "refused a console: the machine has as many open as it may");
+            return ApiError::conflict("This machine already has as many consoles open as it may.").into_response();
+        }
+    };
+
     let endpoint = match manager.console(&machine, kind).await {
         Ok(endpoint) => endpoint,
         Err(e) => return ApiError::from(e).into_response(),
@@ -205,5 +215,29 @@ mod tests {
     fn a_restriction_nobody_understands_is_refused_rather_than_ignored() {
         let refused = resolve_kind("telepathy", None).unwrap_err();
         assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_machine_opens_no_more_consoles_than_it_may() {
+        let first = ConsoleSlot::take_with("counted", 2).expect("the first console fits");
+        let second = ConsoleSlot::take_with("counted", 2).expect("the second console fits");
+        assert!(ConsoleSlot::take_with("counted", 2).is_none(), "the third is refused");
+
+        // The limit is per machine: another one is unaffected.
+        assert!(ConsoleSlot::take_with("other", 2).is_some());
+
+        drop(second);
+        let third = ConsoleSlot::take_with("counted", 2).expect("a closed console gives its slot back");
+        drop(first);
+        drop(third);
+        // Nothing is left behind for a machine with no console open.
+        assert!(!OPEN_CONSOLES.lock().unwrap().contains_key("counted"));
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_no_limit() {
+        let _a = ConsoleSlot::take_with("unlimited", 0).expect("the first console fits");
+        let _b = ConsoleSlot::take_with("unlimited", 0).expect("so does the hundredth");
+        assert!(ConsoleSlot::take_with("unlimited", 0).is_some());
     }
 }
