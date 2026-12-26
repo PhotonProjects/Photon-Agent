@@ -195,6 +195,11 @@ impl Client {
         let timeout = Duration::from_secs(crate::config::get().hypervisor.timeout);
         let url = format!("{}{}", self.base, path);
         let writes = method != reqwest::Method::GET;
+        // Only these two carry their parameters in the body. A DELETE that
+        // has one is answered `501 Not Implemented` by the node's proxy
+        // before anything reads it, so `purge` and the rest go in the query
+        // string, which is where Proxmox looks for them anyway.
+        let in_body = matches!(method, reqwest::Method::POST | reqwest::Method::PUT);
 
         let mut req = self.http.request(method, &url).timeout(timeout);
         match &self.auth {
@@ -216,10 +221,8 @@ impl Client {
                 ));
             }
         }
-        // Proxmox reads parameters from the body on writes, and only from the
-        // query string on reads.
         if !form.is_empty() {
-            req = if writes { req.form(form) } else { req.query(form) };
+            req = if in_body { req.form(form) } else { req.query(form) };
         }
 
         let res = req.send().await.map_err(transport_error)?;

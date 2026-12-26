@@ -206,6 +206,24 @@ impl Driver {
     }
 }
 
+/// Whether a refused power action was only asking for what has already
+/// happened.
+///
+/// Proxmox refuses to stop a container that is not running and to start a
+/// machine that is. Neither is a failure the Panel can act on — the machine
+/// is exactly where it was asked to be — and a Panel that retries a stop
+/// after a timeout would otherwise be told its own success was an error.
+/// Only the two actions that name a state are forgiven: a reboot of a
+/// stopped machine really is a mistake.
+fn already_there(error: &HypervisorError, action: PowerAction) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    match action {
+        PowerAction::Stop | PowerAction::Shutdown => text.contains("not running"),
+        PowerAction::Start => text.contains("already running"),
+        _ => false,
+    }
+}
+
 /// Where a container's root filesystem belongs when a restore does not say.
 ///
 /// Proxmox falls back to a storage it calls `local` when a container is
@@ -901,8 +919,14 @@ impl Hypervisor for Driver {
         if action == Suspend && id.kind == MachineKind::Qemu {
             params.push(p("todisk", 1));
         }
-        let upid: Option<String> =
-            self.client.post(&format!("{}/status/{verb}", self.base(id)), &params).await?;
+                let upid: Option<String> = match self.client.post(&format!("{}/status/{verb}", self.base(id)), &params).await {
+            Ok(upid) => upid,
+            Err(e) if already_there(&e, action) => {
+                tracing::debug!(machine = %id, action = action.as_str(), "the machine is already where it was asked to be");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         tracing::info!(machine = %id, action = action.as_str(), "power action");
         Ok(upid.filter(|u| !u.is_empty()).map(|u| task(&id.node, u)))
     }
@@ -1366,6 +1390,23 @@ mod tests {
         // And the copy ends up answering to its own identifier alone.
         let kept = d.without_identifiers(&tags, source);
         assert_eq!(d.tags_param("abc", &kept), "photon-staging;web;photon-abc");
+    }
+
+    #[test]
+    fn asking_for_what_has_already_happened_is_not_a_failure() {
+        let stopped = HypervisorError::Api { status: 500, message: "CT 106 not running".into() };
+        assert!(already_there(&stopped, PowerAction::Stop));
+        assert!(already_there(&stopped, PowerAction::Shutdown));
+        // Rebooting a machine that is not running is a mistake worth hearing.
+        assert!(!already_there(&stopped, PowerAction::Reboot));
+
+        let running = HypervisorError::Api { status: 500, message: "VM 104 already running".into() };
+        assert!(already_there(&running, PowerAction::Start));
+        assert!(!already_there(&running, PowerAction::Stop));
+
+        // Anything else is still an error.
+        let broken = HypervisorError::Api { status: 500, message: "storage 'local-lvm' is not online".into() };
+        assert!(!already_there(&broken, PowerAction::Start) && !already_there(&broken, PowerAction::Stop));
     }
 
     #[test]
