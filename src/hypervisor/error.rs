@@ -13,8 +13,10 @@ pub type Result<T> = std::result::Result<T, HypervisorError>;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HypervisorError {
-    /// The machine, storage, backup or snapshot does not exist.
-    #[error("{0} does not exist on this node")]
+    /// The machine, storage, backup or snapshot does not exist. The message
+    /// is the whole sentence: a hypervisor that already said "no such volume"
+    /// must not be made to say it twice.
+    #[error("{0}")]
     NotFound(String),
 
     /// The hypervisor holds the object for another operation. Retrying once
@@ -97,7 +99,33 @@ impl HypervisorError {
 
     /// Builds the error for an object the hypervisor does not know.
     pub fn not_found(kind: &str, name: impl std::fmt::Display) -> Self {
-        HypervisorError::NotFound(format!("the {kind} {name}"))
+        HypervisorError::NotFound(format!("the {kind} {name} does not exist on this node"))
+    }
+
+    /// Builds the error for a long running operation that ended badly.
+    ///
+    /// A task's reason reads like the one a refused call carries, so it is
+    /// classified the same way: a snapshot that is not there is a 404 whether
+    /// the hypervisor refused the call or the task it started.
+    pub fn task(id: &str, reason: &str) -> Self {
+        Self::classify(reason)
+            .unwrap_or_else(|| HypervisorError::Task { id: id.to_string(), message: reason.to_string() })
+    }
+
+    /// Recognises the failures hypervisors word the same way everywhere.
+    ///
+    /// Matched loosely on purpose: these sentences are not a stable
+    /// interface, so wording that stops matching leaves the error generic
+    /// rather than mistaking it for something else.
+    pub fn classify(text: &str) -> Option<Self> {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("does not exist") || lower.contains("no such") {
+            return Some(HypervisorError::NotFound(text.to_string()));
+        }
+        if lower.contains("can't lock") || lower.contains("got lock request timeout") || lower.contains("locked") {
+            return Some(HypervisorError::Busy { what: "the machine".into(), reason: text.to_string() });
+        }
+        None
     }
 
     /// Whether the hypervisor says the object is not there.
@@ -135,6 +163,18 @@ mod tests {
         // The node itself is misconfigured, which is never the Panel's fault.
         assert_eq!(HypervisorError::Unauthorized("expired token".into()).status(), 502);
         assert_eq!(HypervisorError::Transport("timed out".into()).status(), 502);
+    }
+
+    #[test]
+    fn a_task_failure_is_classified_like_a_refusal() {
+        // What a snapshot deletion of something that is not there reports.
+        let e = HypervisorError::task("UPID:pve:00056917::qmdelsnapshot:104:", "snapshot 'ghost' does not exist");
+        assert_eq!(e.status(), 404, "a missing object is a 404, task or not");
+        assert_eq!(e.to_string(), "snapshot 'ghost' does not exist");
+
+        let e = HypervisorError::task("UPID:pve:1::qmstart:104:", "start failed: QEMU exited with code 1");
+        assert_eq!(e.status(), 502);
+        assert!(matches!(e, HypervisorError::Task { .. }));
     }
 
     #[test]

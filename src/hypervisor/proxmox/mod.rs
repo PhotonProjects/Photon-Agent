@@ -435,33 +435,19 @@ impl Hypervisor for Driver {
 
     async fn get(&self, id: &MachineId) -> Result<Machine> {
         let cfg = self.config_of(id).await?;
-        // The live state lives in the cluster view, not in the configuration.
-        let r = self
-            .resources()
-            .await?
-            .into_iter()
-            .find(|r| r.vmid == Some(u64::from(id.id)) && r.node.as_deref() == Some(id.node.as_str()))
-            .unwrap_or(model::Resource {
-                kind: kind_path(id.kind).to_string(),
-                node: Some(id.node.clone()),
-                vmid: Some(u64::from(id.id)),
-                name: None,
-                status: None,
-                cpu: None,
-                maxcpu: None,
-                mem: None,
-                maxmem: None,
-                disk: None,
-                maxdisk: None,
-                netin: None,
-                netout: None,
-                diskread: None,
-                diskwrite: None,
-                uptime: None,
-                template: raw_bool(&cfg, "template"),
-                tags: raw_str(&cfg, "tags"),
-                lock: raw_str(&cfg, "lock"),
-            });
+        // Read from the machine's own status rather than from the cluster
+        // view: `pvestatd` refreshes that view every few seconds, which is
+        // long enough for a machine read straight after a power action to
+        // still be reported as it was before.
+        let mut r: model::Resource = self.client.get(&format!("{}/status/current", self.base(id))).await?;
+        r.kind = kind_path(id.kind).to_string();
+        r.node = Some(id.node.clone());
+        r.vmid = Some(u64::from(id.id));
+        // The configuration is authoritative for all three, and a container's
+        // status does not report them at all.
+        r.template = raw_bool(&cfg, "template");
+        r.tags = raw_str(&cfg, "tags");
+        r.lock = raw_str(&cfg, "lock");
         Ok(self.machine_from(&r, id.clone(), &cfg))
     }
 
@@ -1089,7 +1075,7 @@ impl Driver {
             let status = self.task_status(t).await?;
             if !status.running {
                 return match status.failure() {
-                    Some(reason) => Err(HypervisorError::Task { id: t.id.clone(), message: reason.to_string() }),
+                    Some(reason) => Err(client::task_error(&t.id, reason)),
                     None => Ok(()),
                 };
             }

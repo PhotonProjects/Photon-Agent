@@ -326,19 +326,15 @@ fn api_error(status: u16, reason: &str, body: &str) -> HypervisorError {
         details => format!("{head}: {details}"),
     };
     let text = text.as_str();
-    let lower = text.to_ascii_lowercase();
     match status {
         401 => HypervisorError::Unauthorized(text.to_string()),
         403 => HypervisorError::Forbidden(text.to_string()),
         404 => HypervisorError::NotFound(text.to_string()),
-        _ if lower.contains("does not exist") || lower.contains("no such") => {
-            HypervisorError::NotFound(text.to_string())
-        }
-        _ if lower.contains("can't lock") || lower.contains("got lock request timeout") || lower.contains("locked") => {
-            HypervisorError::Busy { what: "the machine".into(), reason: text.to_string() }
-        }
-        400 | 422 => HypervisorError::Invalid(text.to_string()),
-        _ => HypervisorError::Api { status, message: text.to_string() },
+        _ => match HypervisorError::classify(text) {
+            Some(e) => e,
+            None if matches!(status, 400 | 422) => HypervisorError::Invalid(text.to_string()),
+            None => HypervisorError::Api { status, message: text.to_string() },
+        },
     }
 }
 

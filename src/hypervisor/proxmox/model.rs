@@ -103,7 +103,9 @@ pub struct ClusterStatus {
 /// why the agent polls this rather than each machine's own status endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Resource {
-    #[serde(rename = "type")]
+    /// `/cluster/resources` names the kind; a single machine's own status
+    /// does not, and the caller knows it already.
+    #[serde(rename = "type", default)]
     pub kind: String,
     #[serde(default)]
     pub node: Option<String>,
@@ -115,7 +117,9 @@ pub struct Resource {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "de::opt_f64")]
     pub cpu: Option<f64>,
-    #[serde(default, deserialize_with = "de::opt_f64")]
+    /// `status/current` calls the same number `cpus`, which lets one machine
+    /// be read live from it rather than from the cluster view.
+    #[serde(default, alias = "cpus", deserialize_with = "de::opt_f64")]
     pub maxcpu: Option<f64>,
     #[serde(default, deserialize_with = "de::opt_u64")]
     pub mem: Option<u64>,
