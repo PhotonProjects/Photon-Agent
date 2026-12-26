@@ -32,7 +32,8 @@ axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", default-features = false, features = ["cors", "limit"] }
 http = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "query", "http2"] }
+# `form`: the Proxmox API takes its parameters url-encoded, not as JSON.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "stream", "query", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # `std` brings in the PEM file reader used to trust the cluster's own CA.
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -61,8 +62,6 @@ thiserror = "2"
 # Misc
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-rustix = { version = "1", features = ["fs", "net", "process", "system", "thread"] }
-libc = "0.2"
 ipnet = { version = "2", features = ["serde"] }
 percent-encoding = "2"
 base64 = "0.22"
@@ -71,6 +70,14 @@ sha2 = "0.11"
 hmac = "0.13"
 
 mimalloc = { version = "0.1", default-features = false, optional = true }
+
+# Only the agent's host side needs these: the allocator knobs, the systemd
+# notification socket and the socket options of the DHCP listener. Keeping
+# them here lets the unit tests be compiled and run on any machine, while the
+# agent itself is only ever released for Linux.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "net", "process", "system", "thread"] }
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

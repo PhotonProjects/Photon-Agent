@@ -371,13 +371,14 @@ impl Config {
                 .with_context(|| format!("unable to create the directory {}", dir.display()))?;
         }
         let tmp = path.with_extension("yml.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("unable to write {}", tmp.display()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).with_context(|| format!("unable to write {}", tmp.display()))?;
         f.write_all(body.as_bytes()).with_context(|| format!("unable to write {}", tmp.display()))?;
         // Durable before the rename, so a crash cannot leave an empty file in
         // place of a valid configuration.

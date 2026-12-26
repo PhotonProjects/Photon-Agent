@@ -13,6 +13,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod banner;
 mod config;
+mod hypervisor;
+mod jwt;
 mod logging;
 mod utils;
 

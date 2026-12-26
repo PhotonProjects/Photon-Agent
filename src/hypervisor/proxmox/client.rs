@@ -27,6 +27,18 @@ use serde::de::DeserializeOwned;
 use crate::config::ProxmoxConfiguration;
 use crate::hypervisor::error::{HypervisorError, Result};
 
+/// Parameters of one API call.
+///
+/// Keys are owned because most of them are built at run time: a machine's
+/// disks and interfaces are numbered (`scsi0`, `net1`), so there is no fixed
+/// set of names to borrow from.
+pub type Params = Vec<(String, String)>;
+
+/// Builds one parameter. Shortens the long lists the machine mapping produces.
+pub fn p(key: &str, value: impl std::fmt::Display) -> (String, String) {
+    (key.to_string(), value.to_string())
+}
+
 /// A ticket lasts two hours. Refreshing after one leaves a wide margin for a
 /// node whose clock drifts or that is briefly unreachable.
 const TICKET_LIFETIME: Duration = Duration::from_secs(3_600);
@@ -269,7 +281,15 @@ fn api_error(status: u16, reason: &str, body: &str) -> HypervisorError {
 }
 
 /// Builds the TLS configuration described by [`ProxmoxConfiguration`].
+///
+/// `ring` is deprecated upstream for lacking post-quantum key exchanges. That
+/// does not matter for a connection to loopback or to a peer on the same
+/// management network, and it keeps the binary small and free of a C
+/// toolchain at build time, as in Photon Daemon.
+#[allow(deprecated)]
 fn tls_config(cfg: &ProxmoxConfiguration) -> anyhow::Result<rustls::ClientConfig> {
+    use rustls_pki_types::pem::PemObject as _;
+
     crate::utils::init_crypto();
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()

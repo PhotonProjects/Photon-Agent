@@ -66,6 +66,7 @@ pub fn human_duration(seconds: u64) -> String {
 
 /// Sends a notification to systemd (`sd_notify`) when running as a
 /// `Type=notify` service. Silently does nothing otherwise.
+#[cfg(unix)]
 pub fn sd_notify(state: &str) {
     let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
     let path = path.to_string_lossy().to_string();
@@ -84,6 +85,11 @@ pub fn sd_notify(state: &str) {
         let _ = sock.send_to(state.as_bytes(), &path);
     }
 }
+
+/// Stand-in so the crate still builds where the tests are run. The agent is
+/// only released for Linux.
+#[cfg(not(unix))]
+pub fn sd_notify(_state: &str) {}
 
 /// Drop guard running a closure when it goes out of scope.
 ///

@@ -1,0 +1,1165 @@
+//! The Proxmox VE driver.
+//!
+//! # How a Panel machine is matched to a Proxmox one
+//!
+//! Proxmox identifies a machine by a number that is only unique within a
+//! cluster and is reused once a machine is deleted. The Panel identifies it by
+//! a UUID. The agent keeps the two together by writing a tag on every machine
+//! it owns:
+//!
+//! ```text
+//! tags: photon-7f1d2e1e-0000-4000-8000-000000000001
+//! ```
+//!
+//! A tag rather than a line in the description, because `/cluster/resources`
+//! returns tags for every machine of the cluster in a single call. Listing a
+//! hundred machines therefore costs one request, and an agent that loses its
+//! local index rebuilds it from the hypervisor itself instead of orphaning
+//! everything it used to manage.
+//!
+//! # One call rather than one call per machine
+//!
+//! Live usage comes from `/cluster/resources`, which carries CPU, memory,
+//! disk and network counters for every guest at once. Full specifications
+//! still need one configuration read each, so [`Hypervisor::list`] fetches
+//! them a few at a time rather than in sequence or all at once.
+
+mod client;
+mod lxc;
+mod model;
+mod propstring;
+mod qemu;
+mod snippets;
+
+use std::time::Duration;
+
+use futures_util::StreamExt;
+
+use self::client::{Client, Params, p, segment};
+use self::model::{RawConfig, raw_bool, raw_str};
+use super::error::{HypervisorError, Result};
+use super::types::*;
+use super::{
+    BackupOptions, Capabilities, CloneOptions, CreateRequest, CreateSource, DeleteOptions, GuestInterface, Hypervisor,
+    MigrateOptions, RestoreOptions, SnapshotOptions,
+};
+use crate::config;
+
+/// How many machine configurations are read at once when listing.
+///
+/// The API is on loopback and answers in a millisecond or two, so the limit is
+/// there to keep a node with hundreds of machines from opening hundreds of
+/// sockets at once, not to spare the network.
+const LIST_CONCURRENCY: usize = 8;
+
+pub struct Driver {
+    client: Client,
+    /// Node this agent is installed on.
+    node: String,
+    /// Whether machines on other nodes of the cluster are managed too.
+    cluster_wide: bool,
+    /// Prefix of the tag carrying the Panel's identifier.
+    tag_prefix: String,
+}
+
+impl Driver {
+    pub fn new(cfg: &config::Config) -> anyhow::Result<Self> {
+        let node = if cfg.hypervisor.proxmox.node.is_empty() { local_node_name() } else { cfg.hypervisor.proxmox.node.clone() };
+        Ok(Self {
+            client: Client::new(&cfg.hypervisor.proxmox)?,
+            node,
+            cluster_wide: cfg.hypervisor.proxmox.cluster_wide,
+            tag_prefix: cfg.machines.tag_prefix.clone(),
+        })
+    }
+
+    /// `/nodes/{node}/{qemu|lxc}/{vmid}`, the prefix of almost every call.
+    fn base(&self, id: &MachineId) -> String {
+        format!("/nodes/{}/{}/{}", segment(&id.node), kind_path(id.kind), id.id)
+    }
+
+    /// The tag that marks a machine as belonging to one Panel identifier.
+    fn uuid_tag(&self, uuid: &str) -> String {
+        format!("{}-{}", self.tag_prefix, uuid.to_ascii_lowercase())
+    }
+
+    /// Reads the Panel identifier back out of a machine's tags.
+    fn uuid_from_tags(&self, tags: &str) -> Option<String> {
+        let prefix = format!("{}-", self.tag_prefix);
+        tags.split([';', ',']).find_map(|t| t.trim().strip_prefix(&prefix).map(str::to_string))
+    }
+
+    /// Reads a machine's configuration.
+    async fn config_of(&self, id: &MachineId) -> Result<RawConfig> {
+        self.client.get(&format!("{}/config", self.base(id))).await
+    }
+
+    /// Every machine of the cluster, or only the local node's when
+    /// `cluster_wide` is off.
+    async fn resources(&self) -> Result<Vec<model::Resource>> {
+        let all: Vec<model::Resource> = self.client.get("/cluster/resources?type=vm").await?;
+        Ok(all
+            .into_iter()
+            .filter(|r| r.kind == "qemu" || r.kind == "lxc")
+            .filter(|r| self.cluster_wide || r.node.as_deref() == Some(self.node.as_str()))
+            .collect())
+    }
+
+    /// Turns one cluster resource entry into an identity, when it has
+    /// everything needed to address the machine.
+    fn id_of(&self, r: &model::Resource) -> Option<MachineId> {
+        Some(MachineId {
+            uuid: r.tags.as_deref().and_then(|t| self.uuid_from_tags(t)).unwrap_or_default(),
+            node: r.node.clone()?,
+            id: u32::try_from(r.vmid?).ok()?,
+            kind: if r.kind == "lxc" { MachineKind::Container } else { MachineKind::Qemu },
+        })
+    }
+
+    /// Finds a machine by Panel identifier, without trusting the caller's idea
+    /// of where it lives.
+    ///
+    /// The Panel sends a UUID; the node and the number it maps to can change
+    /// under the agent's feet when a machine is migrated. Resolving through
+    /// the cluster's own view keeps a migrated machine reachable.
+    pub async fn resolve(&self, uuid: &str) -> Result<MachineId> {
+        let tag = self.uuid_tag(uuid);
+        for r in self.resources().await? {
+            if r.tags.as_deref().is_some_and(|t| t.split([';', ',']).any(|x| x.trim() == tag))
+                && let Some(id) = self.id_of(&r)
+            {
+                return Ok(MachineId { uuid: uuid.to_string(), ..id });
+            }
+        }
+        Err(HypervisorError::not_found("machine", uuid))
+    }
+
+    /// Builds the agent's view of one machine from a cluster entry and its
+    /// configuration.
+    fn machine_from(&self, r: &model::Resource, id: MachineId, cfg: &RawConfig) -> Machine {
+        let spec = match id.kind {
+            MachineKind::Qemu => qemu::to_spec(cfg),
+            MachineKind::Container => lxc::to_spec(cfg),
+        };
+        Machine {
+            name: if spec.name.is_empty() { r.name.clone().unwrap_or_default() } else { spec.name.clone() },
+            state: parse_state(r.status.as_deref()),
+            uptime: r.uptime.unwrap_or(0),
+            template: r.template.unwrap_or(false),
+            lock: r.lock.clone().or_else(|| raw_str(cfg, "lock")).filter(|l| !l.is_empty()),
+            // The identifying tag is the agent's bookkeeping, not something
+            // the Panel put there, so it is not shown back to it.
+            tags: spec.tags.iter().filter(|t| !t.starts_with(&format!("{}-", self.tag_prefix))).cloned().collect(),
+            id,
+            spec,
+        }
+    }
+
+    /// Storages of a node that accept a given content type.
+    async fn storages_accepting(&self, node: &str, content: &str) -> Result<Vec<Storage>> {
+        Ok(self.storages(node).await?.into_iter().filter(|s| s.active && s.accepts(content)).collect())
+    }
+
+    /// Writes the tag that ties a machine to its Panel identifier, keeping the
+    /// tags the Panel itself asked for.
+    fn tags_param(&self, uuid: &str, tags: &[String]) -> String {
+        let mut all: Vec<String> = tags.iter().filter(|t| !t.is_empty()).cloned().collect();
+        let tag = self.uuid_tag(uuid);
+        if !all.contains(&tag) {
+            all.push(tag);
+        }
+        all.join(";")
+    }
+
+    /// Starts a machine and waits only for the hypervisor to accept the
+    /// request, not for the guest to finish booting.
+    async fn start(&self, id: &MachineId) -> Result<()> {
+        let task: Option<String> = self.client.post(&format!("{}/status/start", self.base(id)), &Params::new()).await?;
+        tracing::debug!(machine = %id, task = ?task, "started");
+        Ok(())
+    }
+}
+
+/// `qemu` or `lxc`, the two paths every machine endpoint hangs off.
+fn kind_path(kind: MachineKind) -> &'static str {
+    match kind {
+        MachineKind::Qemu => "qemu",
+        MachineKind::Container => "lxc",
+    }
+}
+
+fn parse_state(status: Option<&str>) -> MachineState {
+    match status {
+        Some("running") => MachineState::Running,
+        Some("stopped") => MachineState::Stopped,
+        Some("paused") => MachineState::Paused,
+        Some("suspended") => MachineState::Suspended,
+        _ => MachineState::Unknown,
+    }
+}
+
+/// Node name to use when the configuration does not give one.
+///
+/// The agent runs on the node, and Proxmox names a node after its host name,
+/// so reading it locally avoids an API call before the API is even known to
+/// work. `info()` checks the guess against the cluster afterwards.
+fn local_node_name() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .and_then(|h| h.split('.').next().map(|s| s.trim().to_string()))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "localhost".into())
+}
+
+/// Builds a [`TaskRef`] from the identifier Proxmox returns.
+fn task(node: &str, upid: String) -> TaskRef {
+    TaskRef { id: upid, node: node.to_string() }
+}
+
+impl Hypervisor for Driver {
+    fn driver_name(&self) -> &'static str {
+        "proxmox"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            kinds: &[MachineKind::Qemu, MachineKind::Container],
+            consoles: &[ConsoleKind::Vnc, ConsoleKind::Spice, ConsoleKind::Serial],
+            cloud_init: true,
+            snapshots: true,
+            live_snapshots: true,
+            backups: true,
+            backup_server: true,
+            migration: true,
+            live_migration: true,
+            templates: true,
+            cpu_models: true,
+            firewall: true,
+            disk_move: true,
+        }
+    }
+
+    fn local_node(&self) -> &str {
+        &self.node
+    }
+
+    // --- node and inventory ------------------------------------------------
+
+    async fn info(&self) -> Result<HypervisorInfo> {
+        let version: model::Version = self.client.get("/version").await?;
+        // A standalone node has no cluster endpoint; that is not an error.
+        let status: Vec<model::ClusterStatus> = self.client.get("/cluster/status").await.unwrap_or_default();
+        let cluster = status.iter().find(|e| e.kind == "cluster").map(|e| e.name.clone());
+        let nodes: Vec<String> = status.iter().filter(|e| e.kind == "node").map(|e| e.name.clone()).collect();
+
+        if !nodes.is_empty() && !nodes.contains(&self.node) {
+            tracing::warn!(
+                configured = %self.node,
+                known = ?nodes,
+                "the configured node name is not one the cluster knows; set hypervisor.proxmox.node"
+            );
+        }
+        Ok(HypervisorInfo {
+            driver: "proxmox".into(),
+            version: match version.release {
+                Some(r) if !r.is_empty() => format!("{} ({r})", version.version),
+                _ => version.version,
+            },
+            node: self.node.clone(),
+            nodes: if nodes.is_empty() { vec![self.node.clone()] } else { nodes },
+            cluster,
+        })
+    }
+
+    async fn nodes(&self) -> Result<Vec<String>> {
+        if !self.cluster_wide {
+            return Ok(vec![self.node.clone()]);
+        }
+        Ok(self.info().await?.nodes)
+    }
+
+    async fn node_status(&self, node: &str) -> Result<NodeStatus> {
+        let s: model::NodeStatus = self.client.get(&format!("/nodes/{}/status", segment(node))).await?;
+        let load = {
+            let mut out = [0.0; 3];
+            for (i, v) in s.loadavg.iter().take(3).enumerate() {
+                out[i] = v.parse().unwrap_or(0.0);
+            }
+            out
+        };
+        Ok(NodeStatus {
+            name: node.to_string(),
+            uptime: s.uptime.unwrap_or(0),
+            cpu: s.cpu.unwrap_or(0.0),
+            cpu_count: s.cpuinfo.as_ref().and_then(|c| c.cpus).unwrap_or(0) as u32,
+            cpu_model: s.cpuinfo.as_ref().and_then(|c| c.model.clone()),
+            memory_used: s.memory.as_ref().and_then(|m| m.used).unwrap_or(0),
+            memory_total: s.memory.as_ref().and_then(|m| m.total).unwrap_or(0),
+            swap_used: s.swap.as_ref().and_then(|m| m.used).unwrap_or(0),
+            swap_total: s.swap.as_ref().and_then(|m| m.total).unwrap_or(0),
+            disk_used: s.rootfs.as_ref().and_then(|m| m.used).unwrap_or(0),
+            disk_total: s.rootfs.as_ref().and_then(|m| m.total).unwrap_or(0),
+            load,
+            kernel: s.kversion,
+            version: s.pveversion,
+        })
+    }
+
+    async fn storages(&self, node: &str) -> Result<Vec<Storage>> {
+        let list: Vec<model::StorageEntry> = self.client.get(&format!("/nodes/{}/storage", segment(node))).await?;
+        Ok(list
+            .into_iter()
+            .map(|s| Storage {
+                name: s.storage,
+                kind: s.kind,
+                content: s
+                    .content
+                    .map(|c| c.split(',').filter(|v| !v.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default(),
+                total: s.total.unwrap_or(0),
+                used: s.used.unwrap_or(0),
+                available: s.avail.unwrap_or(0),
+                enabled: s.enabled.unwrap_or(true),
+                active: s.active.unwrap_or(false),
+                shared: s.shared.unwrap_or(false),
+            })
+            .collect())
+    }
+
+    async fn volumes(&self, node: &str, storage: &str, content: Option<&str>) -> Result<Vec<Volume>> {
+        let mut path = format!("/nodes/{}/storage/{}/content", segment(node), segment(storage));
+        if let Some(c) = content {
+            path.push_str(&format!("?content={}", segment(c)));
+        }
+        let list: Vec<model::ContentEntry> = self.client.get(&path).await?;
+        Ok(list
+            .into_iter()
+            .map(|v| Volume {
+                content: v.content.clone().unwrap_or_default(),
+                storage: storage.to_string(),
+                size: v.size.unwrap_or(0),
+                format: v.format,
+                machine_id: v.vmid.map(|i| i as u32),
+                created: v.ctime.map(|c| c as i64),
+                notes: v.notes,
+                protected: v.protected.unwrap_or(false),
+                id: v.volid,
+            })
+            .collect())
+    }
+
+    async fn bridges(&self, node: &str) -> Result<Vec<Bridge>> {
+        let list: Vec<model::NetworkEntry> =
+            self.client.get(&format!("/nodes/{}/network?type=any_bridge", segment(node))).await?;
+        Ok(list
+            .into_iter()
+            .map(|n| Bridge {
+                // `cidr` is the modern field; older releases only give the
+                // address and the mask separately.
+                address: n
+                    .cidr
+                    .as_deref()
+                    .and_then(|c| c.parse().ok())
+                    .or_else(|| match (n.address.as_deref(), n.netmask.as_deref()) {
+                        (Some(a), Some(m)) => format!("{a}/{m}").parse().ok().or_else(|| a.parse().ok()),
+                        (Some(a), None) => a.parse().ok(),
+                        _ => None,
+                    }),
+                gateway: n.gateway.and_then(|g| g.parse().ok()),
+                ports: n
+                    .bridge_ports
+                    .map(|p| p.split_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default(),
+                vlan_aware: n.bridge_vlan_aware.unwrap_or(false),
+                comment: n.comments.filter(|c| !c.trim().is_empty()),
+                active: n.active.unwrap_or(false),
+                name: n.iface,
+            })
+            .collect())
+    }
+
+    async fn cpu_models(&self, node: &str) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            name: String,
+        }
+        let list: Vec<Entry> = self.client.get(&format!("/nodes/{}/capabilities/qemu/cpu", segment(node))).await?;
+        Ok(list.into_iter().map(|e| e.name).collect())
+    }
+
+    async fn next_id(&self) -> Result<u32> {
+        let id: String = self.client.get("/cluster/nextid").await?;
+        id.trim().parse().map_err(|_| HypervisorError::Decode(format!("the hypervisor offered {id} as a free id")))
+    }
+
+    // --- machines ----------------------------------------------------------
+
+    async fn list(&self) -> Result<Vec<Machine>> {
+        let resources = self.resources().await?;
+        let machines = futures_util::stream::iter(resources.into_iter().filter_map(|r| {
+            let id = self.id_of(&r)?;
+            Some(async move {
+                match self.config_of(&id).await {
+                    Ok(cfg) => Some(self.machine_from(&r, id, &cfg)),
+                    // A machine that disappears between the listing and its
+                    // configuration is not an error: report the rest.
+                    Err(e) => {
+                        tracing::debug!(machine = %id, error = %e, "skipping a machine while listing");
+                        None
+                    }
+                }
+            })
+        }))
+        .buffer_unordered(LIST_CONCURRENCY)
+        .filter_map(|m| async move { m })
+        .collect::<Vec<_>>()
+        .await;
+        Ok(machines)
+    }
+
+    async fn get(&self, id: &MachineId) -> Result<Machine> {
+        let cfg = self.config_of(id).await?;
+        // The live state lives in the cluster view, not in the configuration.
+        let r = self
+            .resources()
+            .await?
+            .into_iter()
+            .find(|r| r.vmid == Some(u64::from(id.id)) && r.node.as_deref() == Some(id.node.as_str()))
+            .unwrap_or(model::Resource {
+                kind: kind_path(id.kind).to_string(),
+                node: Some(id.node.clone()),
+                vmid: Some(u64::from(id.id)),
+                name: None,
+                status: None,
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+                disk: None,
+                maxdisk: None,
+                netin: None,
+                netout: None,
+                diskread: None,
+                diskwrite: None,
+                uptime: None,
+                template: raw_bool(&cfg, "template"),
+                tags: raw_str(&cfg, "tags"),
+                lock: raw_str(&cfg, "lock"),
+            });
+        Ok(self.machine_from(&r, id.clone(), &cfg))
+    }
+
+    async fn create(&self, req: &CreateRequest) -> Result<(MachineId, TaskRef)> {
+        let cfg = config::get();
+        let node = req.node.clone().unwrap_or_else(|| self.node.clone());
+        let vmid = match req.id {
+            Some(id) => id,
+            None => self.next_id().await?,
+        };
+        let id = MachineId { uuid: req.uuid.clone(), node: node.clone(), id: vmid, kind: req.kind };
+
+        // A clone is its own endpoint on the source machine, not a creation.
+        if let CreateSource::Clone { from, full, storage, snapshot } = &req.source {
+            let opts = CloneOptions {
+                uuid: req.uuid.clone(),
+                id: Some(vmid),
+                name: Some(req.spec.name.clone()).filter(|n| !n.is_empty()),
+                full: *full,
+                storage: storage.clone(),
+                snapshot: snapshot.clone(),
+                target_node: Some(node),
+                description: req.spec.description.clone(),
+            };
+            let (id, task) = self.clone_machine(from, &opts).await?;
+            // The copy inherits the source's configuration; the requested
+            // specification is applied once the copy exists.
+            self.wait_for(&task).await?;
+            self.reconfigure(&id, &req.spec).await?;
+            if req.start {
+                self.start(&id).await?;
+            }
+            return Ok((id, task));
+        }
+
+        let mut params = match req.kind {
+            MachineKind::Qemu => {
+                let seed = (req.spec.cloud_init.is_some()).then(|| cfg.machines.cloudinit_storage.clone());
+                let mut params = qemu::spec_params(&req.spec, vmid, seed.as_deref());
+                if let Some(ci) = &req.spec.cloud_init
+                    && let Some(custom) = snippets::write(&node, &req.uuid, ci, &self.client).await?
+                {
+                    params.push(p("cicustom", custom));
+                }
+                params
+            }
+            MachineKind::Container => lxc::spec_params(&req.spec, true),
+        };
+        params.push(p("vmid", vmid));
+        params.push(p("tags", self.tags_param(&req.uuid, &req.spec.tags)));
+
+        match &req.source {
+            CreateSource::Restore { backup, storage } => {
+                params.push(p("archive", backup));
+                params.push(p("force", 1));
+                if let Some(s) = storage {
+                    params.push(p("storage", s));
+                }
+            }
+            CreateSource::Image { volume } => {
+                // A container is unpacked from a template image.
+                params.retain(|(k, _)| k != "ostemplate");
+                params.push(p("ostemplate", volume));
+            }
+            CreateSource::Blank | CreateSource::Clone { .. } => {}
+        }
+
+        let upid: String =
+            self.client.post(&format!("/nodes/{}/{}", segment(&node), kind_path(req.kind)), &params).await?;
+        let t = task(&node, upid);
+        tracing::info!(machine = %id, task = %t.id, "creating a machine");
+
+        if req.start {
+            self.wait_for(&t).await?;
+            self.start(&id).await?;
+        }
+        Ok((id, t))
+    }
+
+    async fn reconfigure(&self, id: &MachineId, spec: &MachineSpec) -> Result<()> {
+        let cfg = config::get();
+        let current = self.config_of(id).await?;
+        let (mut params, removed) = match id.kind {
+            MachineKind::Qemu => {
+                let seed = (spec.cloud_init.is_some()).then(|| cfg.machines.cloudinit_storage.clone());
+                let params = qemu::spec_params(spec, id.id, seed.as_deref());
+                let removed = qemu::removed_keys(&current, &params);
+                (params, removed)
+            }
+            MachineKind::Container => {
+                let params = lxc::spec_params(spec, false);
+                let removed = lxc::removed_keys(&current, &params);
+                (params, removed)
+            }
+        };
+        // Never drop the tag that ties the machine to the Panel.
+        params.retain(|(k, _)| k != "tags");
+        params.push(p("tags", self.tags_param(&id.uuid, &spec.tags)));
+        if !removed.is_empty() {
+            params.push(p("delete", removed.join(",")));
+        }
+        // An existing volume is never reallocated by an update: only the slots
+        // the machine already has are rewritten, and Proxmox refuses a slot
+        // that would change storage.
+        self.client.put::<serde_json::Value>(&format!("{}/config", self.base(id)), &params).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, id: &MachineId, opts: &DeleteOptions) -> Result<TaskRef> {
+        let machine = self.get(id).await?;
+        if machine.spec.protection && !opts.force {
+            return Err(HypervisorError::Conflict(format!(
+                "the machine {} is protected; clear protection before deleting it",
+                id.uuid
+            )));
+        }
+        if machine.state.is_running() {
+            return Err(HypervisorError::Conflict(format!("the machine {} is running", id.uuid)));
+        }
+        let mut params = Params::new();
+        if opts.purge {
+            params.push(p("purge", 1));
+        }
+        if opts.destroy_unreferenced {
+            params.push(p("destroy-unreferenced-disks", 1));
+        }
+        if opts.force {
+            params.push(p("skiplock", 1));
+        }
+        let upid: String = self.client.delete(&self.base(id), &params).await?;
+        tracing::info!(machine = %id, "deleting a machine");
+        Ok(task(&id.node, upid))
+    }
+
+    async fn clone_machine(&self, id: &MachineId, opts: &CloneOptions) -> Result<(MachineId, TaskRef)> {
+        let newid = match opts.id {
+            Some(v) => v,
+            None => self.next_id().await?,
+        };
+        let target_node = opts.target_node.clone().unwrap_or_else(|| id.node.clone());
+        let mut params = vec![p("newid", newid), p("full", u8::from(opts.full))];
+        if let Some(name) = &opts.name {
+            // A container's name is its host name, here as elsewhere.
+            params.push(p(if id.kind == MachineKind::Container { "hostname" } else { "name" }, name));
+        }
+        if let Some(storage) = &opts.storage {
+            params.push(p("storage", storage));
+        }
+        if let Some(snapshot) = &opts.snapshot {
+            params.push(p("snapname", snapshot));
+        }
+        if let Some(description) = &opts.description {
+            params.push(p("description", description));
+        }
+        if target_node != id.node {
+            params.push(p("target", &target_node));
+        }
+        let upid: String = self.client.post(&format!("{}/clone", self.base(id)), &params).await?;
+        let copy = MachineId { uuid: opts.uuid.clone(), node: target_node.clone(), id: newid, kind: id.kind };
+        tracing::info!(source = %id, copy = %copy, full = opts.full, "cloning a machine");
+        Ok((copy, task(&target_node, upid)))
+    }
+
+    async fn make_template(&self, id: &MachineId) -> Result<TaskRef> {
+        // Proxmox answers this one with no task on some releases, and a UPID
+        // on others.
+        let upid: Option<String> = self.client.post(&format!("{}/template", self.base(id)), &Params::new()).await?;
+        Ok(task(&id.node, upid.unwrap_or_default()))
+    }
+
+    async fn resize_disk(&self, id: &MachineId, slot: &str, size: u64) -> Result<TaskRef> {
+        let current = self.config_of(id).await?;
+        if let Some(existing) = qemu::disk_size(&current, slot)
+            && size < existing
+        {
+            return Err(HypervisorError::Invalid(format!(
+                "{slot} is already {} and a disk cannot be shrunk",
+                crate::utils::human_bytes(existing)
+            )));
+        }
+        let params = vec![p("disk", slot), p("size", propstring::format_size(size))];
+        let upid: Option<String> = self.client.put(&format!("{}/resize", self.base(id)), &params).await?;
+        Ok(task(&id.node, upid.unwrap_or_default()))
+    }
+
+    async fn move_disk(&self, id: &MachineId, slot: &str, storage: &str, delete_source: bool) -> Result<TaskRef> {
+        let (path, disk_key) = match id.kind {
+            MachineKind::Qemu => ("move_disk", "disk"),
+            MachineKind::Container => ("move_volume", "volume"),
+        };
+        let mut params = vec![p(disk_key, slot), p("storage", storage)];
+        if delete_source {
+            params.push(p("delete", 1));
+        }
+        let upid: String = self.client.post(&format!("{}/{path}", self.base(id)), &params).await?;
+        Ok(task(&id.node, upid))
+    }
+
+    async fn migrate(&self, id: &MachineId, opts: &MigrateOptions) -> Result<TaskRef> {
+        let mut params = vec![p("target", &opts.target_node)];
+        if opts.online {
+            // The two hypervisor kinds spell a live move differently.
+            params.push(match id.kind {
+                MachineKind::Qemu => p("online", 1),
+                MachineKind::Container => p("restart", 1),
+            });
+        }
+        if opts.with_local_disks && id.kind == MachineKind::Qemu {
+            params.push(p("with-local-disks", 1));
+        }
+        if let Some(storage) = &opts.target_storage {
+            params.push(p("targetstorage", storage));
+        }
+        let upid: String = self.client.post(&format!("{}/migrate", self.base(id)), &params).await?;
+        tracing::info!(machine = %id, target = %opts.target_node, online = opts.online, "migrating a machine");
+        Ok(task(&id.node, upid))
+    }
+
+    async fn power(&self, id: &MachineId, action: PowerAction, timeout: Option<u64>) -> Result<Option<TaskRef>> {
+        use PowerAction::*;
+        // A container has no reset button: there is no firmware to restart.
+        if action == Reset && id.kind == MachineKind::Container {
+            return Err(HypervisorError::Unsupported("resetting a container"));
+        }
+        let verb = match action {
+            Start => "start",
+            Shutdown => "shutdown",
+            Stop => "stop",
+            Reboot => "reboot",
+            Reset => "reset",
+            Pause => "suspend",
+            Resume => "resume",
+            Suspend => "suspend",
+        };
+        let mut params = Params::new();
+        // Only the two that wait for the guest accept a deadline.
+        if matches!(action, Shutdown | Reboot)
+            && let Some(t) = timeout
+        {
+            params.push(p("timeout", t));
+        }
+        // Proxmox suspends to memory by default and to disk when asked.
+        if action == Suspend && id.kind == MachineKind::Qemu {
+            params.push(p("todisk", 1));
+        }
+        let upid: Option<String> =
+            self.client.post(&format!("{}/status/{verb}", self.base(id)), &params).await?;
+        tracing::info!(machine = %id, action = action.as_str(), "power action");
+        Ok(upid.filter(|u| !u.is_empty()).map(|u| task(&id.node, u)))
+    }
+
+    // --- metrics -----------------------------------------------------------
+
+    async fn stats(&self) -> Result<Vec<MachineStats>> {
+        Ok(self
+            .resources()
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let id = self.id_of(&r)?;
+                Some(MachineStats {
+                    uuid: id.uuid.clone(),
+                    id: id.id,
+                    node: id.node.clone(),
+                    state: parse_state(r.status.as_deref()),
+                    cpu: r.cpu.unwrap_or(0.0),
+                    cpu_count: r.maxcpu.unwrap_or(0.0) as u32,
+                    memory: r.mem.unwrap_or(0),
+                    memory_total: r.maxmem.unwrap_or(0),
+                    disk: r.disk.unwrap_or(0),
+                    disk_total: r.maxdisk.unwrap_or(0),
+                    network_in: r.netin.unwrap_or(0),
+                    network_out: r.netout.unwrap_or(0),
+                    disk_read: r.diskread.unwrap_or(0),
+                    disk_write: r.diskwrite.unwrap_or(0),
+                    uptime: r.uptime.unwrap_or(0),
+                })
+            })
+            .collect())
+    }
+
+    // --- snapshots ---------------------------------------------------------
+
+    async fn snapshots(&self, id: &MachineId) -> Result<Vec<Snapshot>> {
+        let list: Vec<model::SnapshotEntry> = self.client.get(&format!("{}/snapshot", self.base(id))).await?;
+        Ok(list
+            .into_iter()
+            .map(|s| Snapshot {
+                // `current` is the synthetic entry standing for the live
+                // machine; it is listed so the tree has a root, but it can
+                // neither be deleted nor rolled back to.
+                is_current: s.name == "current",
+                description: s.description.filter(|d| !d.is_empty()),
+                created: s.snaptime.unwrap_or(0) as i64,
+                with_memory: s.vmstate.unwrap_or(false),
+                parent: s.parent,
+                name: s.name,
+            })
+            .collect())
+    }
+
+    async fn snapshot_create(&self, id: &MachineId, name: &str, opts: &SnapshotOptions) -> Result<TaskRef> {
+        let mut params = vec![p("snapname", name)];
+        if let Some(d) = &opts.description {
+            params.push(p("description", d));
+        }
+        // Only a virtual machine can have its memory captured.
+        if opts.with_memory && id.kind == MachineKind::Qemu {
+            params.push(p("vmstate", 1));
+        }
+        let upid: String = self.client.post(&format!("{}/snapshot", self.base(id)), &params).await?;
+        Ok(task(&id.node, upid))
+    }
+
+    async fn snapshot_delete(&self, id: &MachineId, name: &str) -> Result<TaskRef> {
+        let upid: String =
+            self.client.delete(&format!("{}/snapshot/{}", self.base(id), segment(name)), &Params::new()).await?;
+        Ok(task(&id.node, upid))
+    }
+
+    async fn snapshot_rollback(&self, id: &MachineId, name: &str) -> Result<TaskRef> {
+        let upid: String = self
+            .client
+            .post(&format!("{}/snapshot/{}/rollback", self.base(id), segment(name)), &Params::new())
+            .await?;
+        tracing::info!(machine = %id, snapshot = name, "rolling back");
+        Ok(task(&id.node, upid))
+    }
+
+    // --- backups -----------------------------------------------------------
+
+    async fn backups(&self, machine: Option<u32>) -> Result<Vec<Backup>> {
+        let mut out = Vec::new();
+        for node in self.nodes().await? {
+            for storage in self.storages_accepting(&node, "backup").await? {
+                let volumes = match self.volumes(&node, &storage.name, Some("backup")).await {
+                    Ok(v) => v,
+                    // One unreachable storage must not hide the archives on
+                    // every other one.
+                    Err(e) => {
+                        tracing::warn!(storage = %storage.name, error = %e, "unable to list backups");
+                        continue;
+                    }
+                };
+                for v in volumes {
+                    let Some(vmid) = v.machine_id else { continue };
+                    if machine.is_some_and(|m| m != vmid) {
+                        continue;
+                    }
+                    out.push(Backup {
+                        machine_id: vmid,
+                        kind: if v.id.contains("lxc") || v.id.contains("-ct-") {
+                            MachineKind::Container
+                        } else {
+                            MachineKind::Qemu
+                        },
+                        created: v.created.unwrap_or(0),
+                        size: v.size,
+                        format: v.format.clone(),
+                        notes: v.notes.clone(),
+                        protected: v.protected,
+                        verified: None,
+                        encrypted: false,
+                        storage: storage.name.clone(),
+                        id: v.id,
+                    });
+                }
+            }
+            if !self.cluster_wide {
+                break;
+            }
+        }
+        out.sort_by(|a, b| b.created.cmp(&a.created));
+        Ok(out)
+    }
+
+    async fn backup_create(&self, id: &MachineId, opts: &BackupOptions) -> Result<TaskRef> {
+        let cfg = config::get();
+        let storage = opts.storage.clone().unwrap_or_else(|| cfg.backups.storage.clone());
+        let mut params = vec![
+            p("vmid", id.id),
+            p("storage", &storage),
+            p("mode", opts.mode.clone().unwrap_or_else(|| cfg.backups.mode.clone())),
+            // The agent manages retention itself; vzdump must not delete
+            // archives behind its back.
+            p("remove", 0),
+        ];
+        // A backup server stores its own format and refuses a compression
+        // option entirely.
+        let to_backup_server = self
+            .storages(&id.node)
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.name == storage))
+            .is_some_and(|s| s.is_backup_server());
+        if !to_backup_server {
+            params.push(p("compress", opts.compression.clone().unwrap_or_else(|| cfg.backups.compression.clone())));
+        }
+        if let Some(notes) = &opts.notes {
+            params.push(p("notes-template", notes));
+        }
+        if opts.protected {
+            params.push(p("protected", 1));
+        }
+        let limit = opts.bandwidth_limit.unwrap_or(cfg.backups.bandwidth_limit);
+        if limit > 0 {
+            params.push(p("bwlimit", limit));
+        }
+        let upid: String = self.client.post(&format!("/nodes/{}/vzdump", segment(&id.node)), &params).await?;
+        tracing::info!(machine = %id, storage = %storage, "backing up");
+        Ok(task(&id.node, upid))
+    }
+
+    async fn backup_delete(&self, backup: &Backup) -> Result<()> {
+        if backup.protected {
+            return Err(HypervisorError::Conflict(format!("the backup {} is protected", backup.id)));
+        }
+        let path = format!(
+            "/nodes/{}/storage/{}/content/{}",
+            segment(&self.node),
+            segment(&backup.storage),
+            segment(&backup.id)
+        );
+        self.client.delete::<serde_json::Value>(&path, &Params::new()).await?;
+        Ok(())
+    }
+
+    async fn backup_restore(&self, id: &MachineId, opts: &RestoreOptions) -> Result<TaskRef> {
+        if !opts.overwrite {
+            return Err(HypervisorError::Conflict(
+                "restoring onto an existing machine replaces its disks; pass overwrite to confirm".into(),
+            ));
+        }
+        let machine = self.get(id).await?;
+        if machine.state.is_running() {
+            return Err(HypervisorError::Conflict(format!("the machine {} must be stopped to restore it", id.uuid)));
+        }
+        let mut params =
+            vec![p("vmid", id.id), p("archive", &opts.backup), p("force", 1), p("tags", self.tags_param(&id.uuid, &machine.tags))];
+        if let Some(storage) = &opts.storage {
+            params.push(p("storage", storage));
+        }
+        // Keeping the current interfaces matters when the archive came from
+        // another node, whose bridges and addresses are not this node's.
+        if opts.keep_networks {
+            for nic in &machine.spec.networks {
+                params.push((nic.slot(), match id.kind {
+                    MachineKind::Qemu => qemu_nic_param(nic),
+                    MachineKind::Container => lxc_nic_param(nic),
+                }));
+            }
+        }
+        let upid: String =
+            self.client.post(&format!("/nodes/{}/{}", segment(&id.node), kind_path(id.kind)), &params).await?;
+        tracing::info!(machine = %id, archive = %opts.backup, "restoring");
+        let t = task(&id.node, upid);
+        if opts.start {
+            self.wait_for(&t).await?;
+            self.start(id).await?;
+        }
+        Ok(t)
+    }
+
+    async fn backup_protect(&self, backup: &Backup, protected: bool) -> Result<()> {
+        let path = format!(
+            "/nodes/{}/storage/{}/content/{}",
+            segment(&self.node),
+            segment(&backup.storage),
+            segment(&backup.id)
+        );
+        self.client.put::<serde_json::Value>(&path, &vec![p("protected", u8::from(protected))]).await?;
+        Ok(())
+    }
+
+    // --- console -----------------------------------------------------------
+
+    async fn console(&self, id: &MachineId, kind: ConsoleKind) -> Result<ConsoleEndpoint> {
+        let endpoint = config::get().hypervisor.proxmox.endpoint.clone();
+        match kind {
+            ConsoleKind::Spice => {
+                if id.kind == MachineKind::Container {
+                    return Err(HypervisorError::Unsupported("SPICE on a container"));
+                }
+                let proxy: model::SpiceProxy =
+                    self.client.post(&format!("{}/spiceproxy", self.base(id)), &Params::new()).await?;
+                Ok(ConsoleEndpoint {
+                    kind,
+                    node: id.node.clone(),
+                    url: proxy.host.clone().unwrap_or_else(|| endpoint.clone()),
+                    ticket: String::new(),
+                    port: proxy.tls_port.unwrap_or(0) as u16,
+                    password: proxy.password,
+                })
+            }
+            // VNC and a serial terminal differ only in which endpoint opens
+            // the session; both are then read over the same websocket.
+            ConsoleKind::Vnc | ConsoleKind::Serial => {
+                let (path, params) = match kind {
+                    ConsoleKind::Serial => (format!("{}/termproxy", self.base(id)), Params::new()),
+                    _ => (format!("{}/vncproxy", self.base(id)), vec![p("websocket", 1)]),
+                };
+                let proxy: model::VncProxy = self.client.post(&path, &params).await?;
+                let url = format!(
+                    "{}/api2/json/nodes/{}/{}/{}/vncwebsocket?port={}&vncticket={}",
+                    endpoint,
+                    segment(&id.node),
+                    kind_path(id.kind),
+                    id.id,
+                    proxy.port,
+                    segment(&proxy.ticket)
+                );
+                Ok(ConsoleEndpoint {
+                    kind,
+                    node: id.node.clone(),
+                    url,
+                    ticket: proxy.ticket,
+                    port: proxy.port as u16,
+                    password: None,
+                })
+            }
+        }
+    }
+
+    // --- tasks -------------------------------------------------------------
+
+    async fn task_status(&self, t: &TaskRef) -> Result<TaskStatus> {
+        let s: model::TaskStatus = self
+            .client
+            .get(&format!("/nodes/{}/tasks/{}/status", segment(&t.node), segment(&t.id)))
+            .await?;
+        Ok(TaskStatus {
+            task: t.clone(),
+            kind: s.kind.unwrap_or_default(),
+            running: s.status.as_deref() == Some("running"),
+            exit_status: s.exitstatus,
+            started: s.starttime.unwrap_or(0) as i64,
+            ended: s.endtime.map(|e| e as i64),
+        })
+    }
+
+    async fn task_log(&self, t: &TaskRef, start: u64, limit: u64) -> Result<Vec<String>> {
+        let lines: Vec<model::TaskLogLine> = self
+            .client
+            .get(&format!(
+                "/nodes/{}/tasks/{}/log?start={start}&limit={limit}",
+                segment(&t.node),
+                segment(&t.id)
+            ))
+            .await?;
+        Ok(lines.into_iter().filter_map(|l| l.t).collect())
+    }
+
+    async fn task_stop(&self, t: &TaskRef) -> Result<()> {
+        self.client
+            .delete::<serde_json::Value>(
+                &format!("/nodes/{}/tasks/{}", segment(&t.node), segment(&t.id)),
+                &Params::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    // --- guest agent -------------------------------------------------------
+
+    async fn guest_interfaces(&self, id: &MachineId) -> Result<Vec<GuestInterface>> {
+        if id.kind == MachineKind::Container {
+            return Err(HypervisorError::Unsupported("the guest agent on a container"));
+        }
+        let path = format!("{}/agent/network-get-interfaces", self.base(id));
+        let answer: model::GuestInterfaces = self.client.get(&path).await?;
+        Ok(answer
+            .result
+            .into_iter()
+            .map(|i| GuestInterface {
+                name: i.name.unwrap_or_default(),
+                mac: i.hardware_address.and_then(|m| m.parse().ok()),
+                addresses: i.ip_addresses.into_iter().filter_map(|a| a.address?.parse().ok()).collect(),
+            })
+            .collect())
+    }
+}
+
+impl Driver {
+    /// Waits for a task, used internally where a step depends on the previous
+    /// one having finished (starting a machine right after creating it).
+    async fn wait_for(&self, t: &TaskRef) -> Result<()> {
+        let cfg = config::get();
+        let interval = Duration::from_millis(cfg.hypervisor.task_poll_interval);
+        let budget = Duration::from_secs(cfg.hypervisor.task_timeout);
+        let started = std::time::Instant::now();
+        loop {
+            let status = self.task_status(t).await?;
+            if !status.running {
+                return match status.failure() {
+                    Some(reason) => Err(HypervisorError::Task { id: t.id.clone(), message: reason.to_string() }),
+                    None => Ok(()),
+                };
+            }
+            if started.elapsed() >= budget {
+                return Err(HypervisorError::TaskTimeout { id: t.id.clone(), waited: started.elapsed() });
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+}
+
+/// Re-renders one interface for a restore that keeps the current networking.
+fn qemu_nic_param(nic: &NicSpec) -> String {
+    let spec = MachineSpec { networks: vec![nic.clone()], ..Default::default() };
+    qemu::spec_params(&spec, 0, None)
+        .into_iter()
+        .find(|(k, _)| k == &nic.slot())
+        .map(|(_, v)| v)
+        .unwrap_or_default()
+}
+
+fn lxc_nic_param(nic: &NicSpec) -> String {
+    let spec = MachineSpec { networks: vec![nic.clone()], ..Default::default() };
+    lxc::spec_params(&spec, false).into_iter().find(|(k, _)| k == &nic.slot()).map(|(_, v)| v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn driver() -> Driver {
+        let mut cfg = config::Config::default();
+        cfg.hypervisor.proxmox.token_id = "root@pam!photon".into();
+        cfg.hypervisor.proxmox.token_secret = "secret".into();
+        cfg.hypervisor.proxmox.node = "pve1".into();
+        Driver::new(&cfg).expect("a driver with a token builds")
+    }
+
+    #[test]
+    fn paths_name_the_right_endpoint_for_each_kind() {
+        let d = driver();
+        let vm = MachineId { uuid: "u".into(), node: "pve1".into(), id: 101, kind: MachineKind::Qemu };
+        let ct = MachineId { uuid: "u".into(), node: "pve1".into(), id: 200, kind: MachineKind::Container };
+        assert_eq!(d.base(&vm), "/nodes/pve1/qemu/101");
+        assert_eq!(d.base(&ct), "/nodes/pve1/lxc/200");
+    }
+
+    #[test]
+    fn the_panel_identifier_survives_a_round_trip_through_tags() {
+        let d = driver();
+        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
+        let tag = d.uuid_tag(uuid);
+        assert_eq!(tag, format!("photon-{uuid}"));
+        assert_eq!(d.uuid_from_tags(&format!("production;{tag};web")).as_deref(), Some(uuid));
+        assert_eq!(d.uuid_from_tags("production;web"), None);
+    }
+
+    #[test]
+    fn tags_keep_what_the_panel_asked_for_and_add_the_marker() {
+        let d = driver();
+        let rendered = d.tags_param("abc", &["production".into(), "web".into()]);
+        assert_eq!(rendered, "production;web;photon-abc");
+        // Writing twice must not pile the marker up.
+        let again = d.tags_param("abc", &rendered.split(';').map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(again, rendered);
+    }
+
+    #[test]
+    fn the_marker_tag_is_not_shown_back_to_the_panel() {
+        let d = driver();
+        let cfg: RawConfig = serde_json::from_str(r#"{"name":"web","tags":"production;photon-abc"}"#).unwrap();
+        let r = model::Resource {
+            kind: "qemu".into(),
+            node: Some("pve1".into()),
+            vmid: Some(101),
+            name: Some("web".into()),
+            status: Some("running".into()),
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
+            diskread: None,
+            diskwrite: None,
+            uptime: Some(10),
+            template: Some(false),
+            tags: Some("production;photon-abc".into()),
+            lock: None,
+        };
+        let id = MachineId { uuid: "abc".into(), node: "pve1".into(), id: 101, kind: MachineKind::Qemu };
+        let m = d.machine_from(&r, id, &cfg);
+        assert_eq!(m.tags, vec!["production".to_string()]);
+        assert_eq!(m.state, MachineState::Running);
+    }
+
+    #[test]
+    fn states_that_are_not_modelled_are_not_guessed_at() {
+        assert_eq!(parse_state(Some("running")), MachineState::Running);
+        assert_eq!(parse_state(Some("stopped")), MachineState::Stopped);
+        assert_eq!(parse_state(Some("something-new")), MachineState::Unknown);
+        assert_eq!(parse_state(None), MachineState::Unknown);
+    }
+
+    #[test]
+    fn kind_paths_match_the_api() {
+        assert_eq!(kind_path(MachineKind::Qemu), "qemu");
+        assert_eq!(kind_path(MachineKind::Container), "lxc");
+    }
+
+    #[test]
+    fn every_console_protocol_is_advertised() {
+        let caps = driver().capabilities();
+        assert!(caps.consoles.contains(&ConsoleKind::Vnc));
+        assert!(caps.consoles.contains(&ConsoleKind::Spice));
+        assert!(caps.consoles.contains(&ConsoleKind::Serial));
+        assert!(caps.kinds.contains(&MachineKind::Container));
+        assert!(caps.cloud_init && caps.live_snapshots && caps.backup_server);
+    }
+}
