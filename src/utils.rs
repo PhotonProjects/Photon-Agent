@@ -1,6 +1,23 @@
 //! Small shared helpers.
 
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+use std::time::Instant;
+
+/// When this process started, for the uptime the Panel displays.
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// Records the start of the process. Called once, early in `main`.
+///
+/// Set explicitly rather than lazily on the first read, so the uptime is the
+/// agent's and not the time since something first asked for it.
+pub fn mark_start() {
+    let _ = STARTED.set(Instant::now());
+}
+
+/// How long the agent has been running. Zero until [`mark_start`] is called.
+pub fn uptime() -> std::time::Duration {
+    STARTED.get().map(Instant::elapsed).unwrap_or_default()
+}
 
 /// Tunes the system allocator for a long running, mostly idle agent.
 ///

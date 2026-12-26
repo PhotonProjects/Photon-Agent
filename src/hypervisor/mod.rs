@@ -285,6 +285,13 @@ pub trait Hypervisor: Send + Sync + 'static {
     /// reach it. The credential it carries is short lived and single use.
     async fn console(&self, id: &MachineId, kind: ConsoleKind) -> Result<ConsoleEndpoint>;
 
+    /// Connects to an endpoint [`Hypervisor::console`] returned.
+    ///
+    /// The driver opens the stream itself because only it knows how its
+    /// console socket is authenticated and which certificate the node is
+    /// allowed to present. Everything above only pumps bytes.
+    async fn console_connect(&self, endpoint: &ConsoleEndpoint) -> Result<ConsoleStream>;
+
     // --- tasks -------------------------------------------------------------
 
     async fn task_status(&self, task: &TaskRef) -> Result<TaskStatus>;
@@ -419,6 +426,7 @@ dispatch! {
     backup_protect(backup: &Backup, protected: bool) -> ();
 
     console(id: &MachineId, kind: ConsoleKind) -> ConsoleEndpoint;
+    console_connect(endpoint: &ConsoleEndpoint) -> ConsoleStream;
 
     task_status(task: &TaskRef) -> TaskStatus;
     task_log(task: &TaskRef, start: u64, limit: u64) -> Vec<String>;

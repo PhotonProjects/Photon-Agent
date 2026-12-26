@@ -11,7 +11,7 @@ use std::time::Duration;
 /// Result of every driver call.
 pub type Result<T> = std::result::Result<T, HypervisorError>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum HypervisorError {
     /// The machine, storage, backup or snapshot does not exist.
     #[error("{0} does not exist on this node")]

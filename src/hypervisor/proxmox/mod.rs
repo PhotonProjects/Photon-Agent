@@ -969,6 +969,16 @@ impl Hypervisor for Driver {
         }
     }
 
+    async fn console_connect(&self, endpoint: &ConsoleEndpoint) -> Result<ConsoleStream> {
+        // SPICE is not a websocket at all: the client is given a connection
+        // file and talks to the proxy directly, so there is nothing here to
+        // pump bytes through.
+        if endpoint.kind == ConsoleKind::Spice {
+            return Err(HypervisorError::Unsupported("proxying a SPICE console"));
+        }
+        self.client.websocket(&endpoint.url).await
+    }
+
     // --- tasks -------------------------------------------------------------
 
     async fn task_status(&self, t: &TaskRef) -> Result<TaskStatus> {

@@ -712,6 +712,14 @@ pub struct ConsoleEndpoint {
     pub password: Option<String>,
 }
 
+/// A console session, once it has been opened.
+///
+/// A websocket because that is what every hypervisor worth proxying offers
+/// and what a browser can consume unchanged; the agent is a pump between the
+/// two, not a protocol translator.
+pub type ConsoleStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// A long running operation the hypervisor accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRef {

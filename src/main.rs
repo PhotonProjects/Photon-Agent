@@ -19,6 +19,7 @@ mod logging;
 mod machine;
 mod network;
 mod remote;
+mod router;
 mod stats;
 mod utils;
 

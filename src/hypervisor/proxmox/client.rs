@@ -26,6 +26,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::ProxmoxConfiguration;
 use crate::hypervisor::error::{HypervisorError, Result};
+use crate::hypervisor::types::ConsoleStream;
 
 /// Parameters of one API call.
 ///
@@ -74,7 +75,12 @@ pub struct Client {
     base: String,
     auth: Auth,
     ticket: RwLock<Option<Ticket>>,
+    /// Kept because the console websocket is opened outside `reqwest` and has
+    /// to trust the node exactly as the API client does.
+    tls: Arc<rustls::ClientConfig>,
 }
+
+
 
 /// Envelope every Proxmox answer is wrapped in.
 #[derive(Deserialize)]
@@ -87,7 +93,7 @@ impl Client {
         let tls = tls_config(cfg)?;
         let http = reqwest::Client::builder()
             .user_agent(format!("Photon Agent/v{}", crate::VERSION))
-            .use_preconfigured_tls(tls)
+            .use_preconfigured_tls(tls.clone())
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4)
@@ -102,7 +108,62 @@ impl Client {
             Auth::None
         };
 
-        Ok(Self { http, base: format!("{}/api2/json", cfg.endpoint), auth, ticket: RwLock::new(None) })
+        Ok(Self {
+            http,
+            base: format!("{}/api2/json", cfg.endpoint),
+            auth,
+            ticket: RwLock::new(None),
+            tls: Arc::new(tls),
+        })
+    }
+
+    /// Opens a console websocket on the node.
+    ///
+    /// Done here rather than in a generic websocket helper because only this
+    /// client knows how the node is authenticated and which certificate it is
+    /// allowed to present. The credential never leaves this process: the
+    /// browser is talking to the agent, and the agent is talking to Proxmox.
+    pub async fn websocket(&self, url: &str) -> Result<ConsoleStream> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        // The console lives at the same host as the API, which was given as
+        // an `https://` URL.
+        let url = match url.strip_prefix("https://") {
+            Some(rest) => format!("wss://{rest}"),
+            None => url.replacen("http://", "ws://", 1),
+        };
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| HypervisorError::Invalid(format!("invalid console address: {e}")))?;
+        let headers = request.headers_mut();
+        match &self.auth {
+            Auth::Token { header } => {
+                headers.insert(
+                    reqwest::header::AUTHORIZATION,
+                    header.parse().map_err(|_| HypervisorError::Unauthorized("malformed API token".into()))?,
+                );
+            }
+            Auth::Password { .. } => {
+                let (cookie, _) = self.session().await?;
+                let value = format!("PVEAuthCookie={cookie}");
+                headers.insert(
+                    reqwest::header::COOKIE,
+                    value.parse().map_err(|_| HypervisorError::Unauthorized("malformed session ticket".into()))?,
+                );
+            }
+            Auth::None => {
+                return Err(HypervisorError::Unauthorized("no hypervisor credentials are configured".into()));
+            }
+        }
+        // Proxmox speaks the `binary` subprotocol on its console sockets.
+        headers.insert("Sec-WebSocket-Protocol", "binary".parse().expect("a static header value"));
+
+        let connector = tokio_tungstenite::Connector::Rustls(Arc::clone(&self.tls));
+        let (stream, _) = tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
+            .await
+            .map_err(|e| HypervisorError::Transport(format!("unable to open the console socket: {e}")))?;
+        Ok(stream)
     }
 
     /// Reads a resource.
