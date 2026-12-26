@@ -83,10 +83,42 @@ impl Driver {
         format!("{}-{}", self.tag_prefix, uuid.to_ascii_lowercase())
     }
 
+    /// Replaces whatever identifier tag a machine carries with its own.
+    ///
+    /// Needed wherever Proxmox builds a machine out of another one and copies
+    /// its tags along with the rest.
+    async fn retag(&self, id: &MachineId) -> Result<()> {
+        let current = self.config_of(id).await?;
+        let prefix = format!("{}-", self.tag_prefix);
+        let kept: Vec<String> = raw_str(&current, "tags")
+            .unwrap_or_default()
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.starts_with(&prefix))
+            .map(str::to_string)
+            .collect();
+        let params = vec![p("tags", self.tags_param(&id.uuid, &kept))];
+        self.client.put::<serde_json::Value>(&format!("{}/config", self.base(id)), &params).await?;
+        Ok(())
+    }
+
     /// Reads the Panel identifier back out of a machine's tags.
+    ///
+    /// An administrator is free to write `photon-staging` on a machine, and
+    /// Proxmox sorts tags alphabetically, so the first tag carrying the
+    /// prefix is not necessarily the identifier. The one that looks like a
+    /// UUID wins; anything else is only used when there is no better
+    /// candidate, for a Panel that names machines some other way.
     fn uuid_from_tags(&self, tags: &str) -> Option<String> {
         let prefix = format!("{}-", self.tag_prefix);
-        tags.split([';', ',']).find_map(|t| t.trim().strip_prefix(&prefix).map(str::to_string))
+        let mut fallback = None;
+        for tag in tags.split([';', ',']).filter_map(|t| t.trim().strip_prefix(&prefix)) {
+            if looks_like_uuid(tag) {
+                return Some(tag.to_string());
+            }
+            fallback.get_or_insert_with(|| tag.to_string());
+        }
+        fallback
     }
 
     /// Reads a machine's configuration.
@@ -116,31 +148,18 @@ impl Driver {
         })
     }
 
-    /// Finds a machine by Panel identifier, without trusting the caller's idea
-    /// of where it lives.
-    ///
-    /// The Panel sends a UUID; the node and the number it maps to can change
-    /// under the agent's feet when a machine is migrated. Resolving through
-    /// the cluster's own view keeps a migrated machine reachable.
-    pub async fn resolve(&self, uuid: &str) -> Result<MachineId> {
-        let tag = self.uuid_tag(uuid);
-        for r in self.resources().await? {
-            if r.tags.as_deref().is_some_and(|t| t.split([';', ',']).any(|x| x.trim() == tag))
-                && let Some(id) = self.id_of(&r)
-            {
-                return Ok(MachineId { uuid: uuid.to_string(), ..id });
-            }
-        }
-        Err(HypervisorError::not_found("machine", uuid))
-    }
-
     /// Builds the agent's view of one machine from a cluster entry and its
     /// configuration.
     fn machine_from(&self, r: &model::Resource, id: MachineId, cfg: &RawConfig) -> Machine {
-        let spec = match id.kind {
+        let mut spec = match id.kind {
             MachineKind::Qemu => qemu::to_spec(cfg),
             MachineKind::Container => lxc::to_spec(cfg),
         };
+        // Hidden by name rather than by prefix: a tag an administrator wrote
+        // that happens to start the same way is theirs, and writing the spec
+        // back must not drop it.
+        let marker = self.uuid_tag(&id.uuid);
+        spec.tags.retain(|t| t != &marker);
         Machine {
             name: if spec.name.is_empty() { r.name.clone().unwrap_or_default() } else { spec.name.clone() },
             state: parse_state(r.status.as_deref()),
@@ -149,7 +168,7 @@ impl Driver {
             lock: r.lock.clone().or_else(|| raw_str(cfg, "lock")).filter(|l| !l.is_empty()),
             // The identifying tag is the agent's bookkeeping, not something
             // the Panel put there, so it is not shown back to it.
-            tags: spec.tags.iter().filter(|t| !t.starts_with(&format!("{}-", self.tag_prefix))).cloned().collect(),
+            tags: spec.tags.clone(),
             id,
             spec,
         }
@@ -178,6 +197,17 @@ impl Driver {
         tracing::debug!(machine = %id, task = ?task, "started");
         Ok(())
     }
+}
+
+/// Whether a tag's suffix has the shape of a UUID, `8-4-4-4-12` hexadecimal.
+///
+/// Only the shape matters: this tells an identifier the Panel wrote apart
+/// from a word an administrator wrote, nothing more.
+fn looks_like_uuid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.len() == 5
+        && [8, 4, 4, 4, 12] == [groups[0].len(), groups[1].len(), groups[2].len(), groups[3].len(), groups[4].len()]
+        && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// `qemu` or `lxc`, the two paths every machine endpoint hangs off.
@@ -410,6 +440,26 @@ impl Hypervisor for Driver {
 
     // --- machines ----------------------------------------------------------
 
+    /// Finds a machine by Panel identifier, without trusting the caller's idea
+    /// of where it lives.
+    ///
+    /// The Panel sends a UUID; the node and the number it maps to can change
+    /// under the agent's feet when a machine is migrated. Resolving through
+    /// the cluster's own view keeps a migrated machine reachable, and the tag
+    /// is matched whole, so a machine carrying several of them is still
+    /// found by the one that was asked for.
+    async fn resolve(&self, uuid: &str) -> Result<MachineId> {
+        let tag = self.uuid_tag(uuid);
+        for r in self.resources().await? {
+            if r.tags.as_deref().is_some_and(|t| t.split([';', ',']).any(|x| x.trim() == tag))
+                && let Some(id) = self.id_of(&r)
+            {
+                return Ok(MachineId { uuid: uuid.to_string(), ..id });
+            }
+        }
+        Err(HypervisorError::not_found("machine", uuid))
+    }
+
     async fn list(&self) -> Result<Vec<Machine>> {
         let resources = self.resources().await?;
         let machines = futures_util::stream::iter(resources.into_iter().filter_map(|r| {
@@ -631,7 +681,15 @@ impl Hypervisor for Driver {
         let upid: String = self.client.post(&format!("{}/clone", self.base(id)), &params).await?;
         let copy = MachineId { uuid: opts.uuid.clone(), node: target_node.clone(), id: newid, kind: id.kind };
         tracing::info!(source = %id, copy = %copy, full = opts.full, "cloning a machine");
-        Ok((copy, task(&target_node, upid)))
+        let task = task(&target_node, upid);
+
+        // Proxmox copies the source's tags, the one tying it to its Panel
+        // identifier included: the copy would answer to its source's uuid and
+        // to none of its own, and resolving that uuid would find two
+        // machines. Rewritten as soon as the copy exists.
+        self.wait_for(&task).await?;
+        self.retag(&copy).await?;
+        Ok((copy, task))
     }
 
     async fn make_template(&self, id: &MachineId) -> Result<TaskRef> {
@@ -1131,6 +1189,28 @@ mod tests {
         assert_eq!(tag, format!("photon-{uuid}"));
         assert_eq!(d.uuid_from_tags(&format!("production;{tag};web")).as_deref(), Some(uuid));
         assert_eq!(d.uuid_from_tags("production;web"), None);
+    }
+
+    #[test]
+    fn a_tag_an_administrator_wrote_is_not_taken_for_an_identifier() {
+        let d = driver();
+        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
+        // Proxmox sorts tags, so one an administrator wrote can come first
+        // and still carry the prefix.
+        let tags = format!("photon-staging;{};web", d.uuid_tag(uuid));
+        assert_eq!(d.uuid_from_tags(&tags).as_deref(), Some(uuid));
+
+        // With nothing better, the prefixed tag is still the best guess: a
+        // Panel is free to name its machines some other way.
+        assert_eq!(d.uuid_from_tags("photon-staging;web").as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn a_uuid_is_told_apart_from_a_word() {
+        assert!(looks_like_uuid("7f1d2e1e-0000-4000-8000-000000000001"));
+        assert!(!looks_like_uuid("staging"));
+        assert!(!looks_like_uuid("7f1d2e1e-0000-4000-8000"));
+        assert!(!looks_like_uuid("zzzzzzzz-0000-4000-8000-000000000001"));
     }
 
     #[test]

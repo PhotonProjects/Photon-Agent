@@ -242,6 +242,9 @@ pub trait Hypervisor: Send + Sync + 'static {
     // --- machines ----------------------------------------------------------
 
     async fn list(&self) -> Result<Vec<Machine>>;
+    /// Finds a machine by the Panel's identifier, asking the hypervisor
+    /// rather than any index the agent keeps.
+    async fn resolve(&self, uuid: &str) -> Result<MachineId>;
     async fn get(&self, id: &MachineId) -> Result<Machine>;
     async fn create(&self, req: &CreateRequest) -> Result<(MachineId, TaskRef)>;
     /// Applies a specification to an existing machine. Fields the hypervisor
@@ -401,6 +404,7 @@ dispatch! {
     next_id() -> u32;
 
     list() -> Vec<Machine>;
+    resolve(uuid: &str) -> MachineId;
     get(id: &MachineId) -> Machine;
     create(req: &CreateRequest) -> (MachineId, TaskRef);
     reconfigure(id: &MachineId, spec: &MachineSpec) -> ();

@@ -113,7 +113,13 @@ impl Manager {
             return Ok(id);
         }
         self.refresh().await?;
-        self.cached(uuid).ok_or_else(|| HypervisorError::not_found("machine", uuid))
+        if let Some(id) = self.cached(uuid) {
+            return Ok(id);
+        }
+        // The index maps each machine to the one identifier read back from
+        // it; asking the hypervisor for this identifier instead matches the
+        // tag exactly, which finds a machine the index read differently.
+        self.hypervisor.resolve(uuid).await
     }
 
     fn cached(&self, uuid: &str) -> Option<MachineId> {

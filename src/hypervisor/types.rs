@@ -751,14 +751,28 @@ pub struct TaskStatus {
 impl TaskStatus {
     /// Whether the task finished successfully.
     pub fn succeeded(&self) -> bool {
-        !self.running && self.exit_status.as_deref() == Some("OK")
+        !self.running && self.failure().is_none()
     }
 
     /// The failure reason, if the task finished and failed.
+    ///
+    /// A task that did its work but had something to say about it ends as
+    /// `WARNINGS: 1` rather than `OK`. Starting a machine that warns is still
+    /// a machine that started, so that is not a failure — see
+    /// [`TaskStatus::warning`].
     pub fn failure(&self) -> Option<&str> {
         match self.exit_status.as_deref() {
             Some("OK") | None => None,
+            Some(e) if e.starts_with("WARNINGS") => None,
             Some(e) => Some(e),
+        }
+    }
+
+    /// What the hypervisor complained about while succeeding, if anything.
+    pub fn warning(&self) -> Option<&str> {
+        match self.exit_status.as_deref() {
+            Some(e) if e.starts_with("WARNINGS") => Some(e),
+            _ => None,
         }
     }
 }
@@ -956,9 +970,16 @@ mod tests {
         let ok = TaskStatus { running: false, exit_status: Some("OK".into()), ..base.clone() };
         assert!(ok.succeeded() && ok.failure().is_none());
 
-        let bad = TaskStatus { running: false, exit_status: Some("storage full".into()), ..base };
+        let bad = TaskStatus { running: false, exit_status: Some("storage full".into()), ..base.clone() };
         assert!(!bad.succeeded());
         assert_eq!(bad.failure(), Some("storage full"));
+        assert_eq!(bad.warning(), None);
+
+        // A machine that started while the hypervisor grumbled did start.
+        let noisy = TaskStatus { running: false, exit_status: Some("WARNINGS: 1".into()), ..base };
+        assert!(noisy.succeeded(), "a warning is not a failure");
+        assert_eq!(noisy.failure(), None);
+        assert_eq!(noisy.warning(), Some("WARNINGS: 1"));
     }
 
     #[test]
