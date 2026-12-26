@@ -32,13 +32,15 @@ pub use types::*;
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config;
 
 /// What a driver can and cannot do.
 ///
 /// Reported to the Panel so it can hide what this node will never accept,
 /// instead of offering a button that always fails.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Capabilities {
     /// Guest kinds this hypervisor runs.
     pub kinds: &'static [MachineKind],
@@ -121,20 +123,28 @@ pub struct DeleteOptions {
     pub force: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneOptions {
     /// Identifier the Panel will know the copy by.
     pub uuid: String,
+    #[serde(default)]
     pub id: Option<u32>,
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub full: bool,
+    #[serde(default)]
     pub storage: Option<String>,
+    #[serde(default)]
     pub snapshot: Option<String>,
+    #[serde(default)]
     pub target_node: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SnapshotOptions {
     pub description: Option<String>,
     /// Captures the memory of a running guest, so rolling back resumes
@@ -142,7 +152,8 @@ pub struct SnapshotOptions {
     pub with_memory: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackupOptions {
     /// Storage that receives the archive. Falls back to `backups.storage`.
     pub storage: Option<String>,
@@ -155,29 +166,36 @@ pub struct BackupOptions {
     pub bandwidth_limit: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreOptions {
     /// Archive to restore, as [`Backup::id`] gives it.
     pub backup: String,
     /// Storage the restored disks land on. `None` keeps the archive's.
+    #[serde(default)]
     pub storage: Option<String>,
     /// Replaces the machine's current disks. Without it, restoring onto an
     /// existing machine is refused.
+    #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
     pub start: bool,
     /// Keeps the machine's current network interfaces rather than the ones
     /// recorded in the archive, which is what you want when the archive comes
     /// from another node.
+    #[serde(default)]
     pub keep_networks: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrateOptions {
     pub target_node: String,
     /// Moves the guest without stopping it.
+    #[serde(default)]
     pub online: bool,
     /// Copies disks held on storage that only the source node can reach.
+    #[serde(default)]
     pub with_local_disks: bool,
+    #[serde(default)]
     pub target_storage: Option<String>,
 }
 

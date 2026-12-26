@@ -102,6 +102,9 @@ pub struct Config {
     /// whitespace and trailing slashes are removed when loading. Its origin is
     /// always allowed to open a console websocket from a browser.
     pub remote: String,
+    /// Seconds one call to the Panel may take before it is given up on and
+    /// retried. Values below 5 are raised to 5.
+    pub remote_timeout: u64,
     pub api: ApiConfiguration,
     pub system: SystemConfiguration,
     pub hypervisor: HypervisorConfiguration,
@@ -129,6 +132,7 @@ impl Default for Config {
             token_id: String::new(),
             token: String::new(),
             remote: String::new(),
+            remote_timeout: 30,
             api: ApiConfiguration::default(),
             system: SystemConfiguration::default(),
             hypervisor: HypervisorConfiguration::default(),
@@ -410,6 +414,14 @@ impl Config {
     /// Absolute path of a file under `system.root_directory`.
     pub fn root_path(&self, name: &str) -> PathBuf {
         Path::new(&self.system.root_directory).join(name)
+    }
+
+    /// The `Authorization` header this node presents to the Panel.
+    ///
+    /// The identifier travels with the secret so the Panel can tell which of
+    /// its nodes is calling without having to try every token it knows.
+    pub fn panel_authorization(&self) -> String {
+        format!("Bearer {}.{}", self.token_id, self.token)
     }
 }
 
