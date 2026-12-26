@@ -311,7 +311,21 @@ fn transport_error(e: reqwest::Error) -> HypervisorError {
 /// stable interface, so a message that stops matching degrades to a generic
 /// [`HypervisorError::Api`] rather than being mistaken for something else.
 fn api_error(status: u16, reason: &str, body: &str) -> HypervisorError {
-    let text = if reason.is_empty() { body } else { reason };
+    let (message, details) = body_error(body);
+    // Proxmox says what went wrong on the status line, which HTTP clients
+    // drop, and in the body, which they do not. The body wins: `reason` is
+    // usually only the status code spelled out.
+    let head = match (message.as_str(), reason) {
+        ("", "") => body,
+        ("", reason) => reason,
+        (message, _) => message,
+    };
+    let text = match details {
+        details if details.is_empty() => head.to_string(),
+        details if head.is_empty() => details,
+        details => format!("{head}: {details}"),
+    };
+    let text = text.as_str();
     let lower = text.to_ascii_lowercase();
     match status {
         401 => HypervisorError::Unauthorized(text.to_string()),
@@ -326,6 +340,32 @@ fn api_error(status: u16, reason: &str, body: &str) -> HypervisorError {
         400 | 422 => HypervisorError::Invalid(text.to_string()),
         _ => HypervisorError::Api { status, message: text.to_string() },
     }
+}
+
+/// Reads what Proxmox put in the body of a failure: the sentence it also
+/// wrote on the status line, and the reason each parameter was refused.
+///
+/// Both matter. A failed call answers `500 QEMU guest agent is not running`
+/// with that sentence in `message`, and a refused one answers `400 Bad
+/// Request` with the useful part in `errors` — neither survives in the status
+/// code alone.
+fn body_error(body: &str) -> (String, String) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (String::new(), String::new());
+    };
+    let message = value.get("message").and_then(serde_json::Value::as_str).unwrap_or_default().trim().to_string();
+    let details = match value.get("errors").and_then(serde_json::Value::as_object) {
+        Some(errors) => errors
+            .iter()
+            .map(|(parameter, reason)| match reason.as_str() {
+                Some(reason) => format!("{parameter}: {}", reason.trim()),
+                None => parameter.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => String::new(),
+    };
+    (message, details)
 }
 
 /// Builds the TLS configuration described by [`ProxmoxConfiguration`].
@@ -532,6 +572,35 @@ mod tests {
     fn segments_hide_volume_separators() {
         assert_eq!(segment("local:backup/vzdump-qemu-100.vma.zst"), "local%3Abackup%2Fvzdump%2Dqemu%2D100%2Evma%2Ezst");
         assert_eq!(segment("vmbr0"), "vmbr0");
+    }
+
+    #[test]
+    fn a_refusal_says_which_parameter_was_refused() {
+        // What Proxmox actually answers a creation it does not like.
+        let body = r#"{"data":null,"errors":{"scsi0":"invalid format - format error\nsize: property is missing and it is not optional\n"}}"#;
+        let e = api_error(400, "Parameter verification failed.", body);
+        let message = e.to_string();
+        assert!(message.contains("scsi0"), "{message}");
+        assert!(message.contains("property is missing"), "{message}");
+        assert!(message.contains("Parameter verification failed."), "{message}");
+    }
+
+    #[test]
+    fn a_failure_keeps_the_sentence_the_status_line_lost() {
+        // What Proxmox answers when the guest agent is not there; the status
+        // line that carried it is gone by the time the client sees it.
+        let body = r#"{"message":"QEMU guest agent is not running\n","data":null}"#;
+        let e = api_error(500, "Internal Server Error", body);
+        assert_eq!(e.to_string(), "the hypervisor answered 500: QEMU guest agent is not running");
+    }
+
+    #[test]
+    fn a_body_with_nothing_to_add_is_left_alone() {
+        assert_eq!(body_error(""), (String::new(), String::new()));
+        assert_eq!(body_error(r#"{"data":null}"#), (String::new(), String::new()));
+        assert_eq!(body_error("not json at all"), (String::new(), String::new()));
+        assert_eq!(api_error(500, "start failed: QEMU exited with code 1", "").to_string(),
+            "the hypervisor answered 500: start failed: QEMU exited with code 1");
     }
 
     #[test]

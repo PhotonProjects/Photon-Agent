@@ -28,7 +28,11 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/etc/photon /var/lib/photon-agent /var/log/photon-agent
+# systemd creates these before the namespace is built, which a path listed in
+# ReadWritePaths is not: on a fresh install it would refuse to start at all.
+StateDirectory=photon-agent
+LogsDirectory=photon-agent
+ReadWritePaths=/etc/photon
 
 [Install]
 WantedBy=multi-user.target

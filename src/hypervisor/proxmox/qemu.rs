@@ -11,8 +11,11 @@
 //!   marks the latter, and a volume ending in `cloudinit` is the generated
 //!   seed drive. Neither is a disk the Panel should show as storage.
 //! - A network interface hides its hardware address in the key that names the
-//!   device model: `virtio=BC:24:11:3A:4F:01`. The model is therefore found by
-//!   looking for the key whose value is a MAC address.
+//!   device model: `virtio=BC:24:11:3A:4F:01`, which is also how Proxmox
+//!   writes one back. It is read by looking for the key whose value is a MAC
+//!   address, but written as the explicit `model=` and `macaddr=` pair: the
+//!   short form has no way to say "any address", and `virtio=` on its own is
+//!   refused.
 
 use std::fmt::Write as _;
 
@@ -197,14 +200,20 @@ fn disk_from(bus: DiskBus, index: u8, props: &PropString) -> DiskSpec {
 /// Reads an interface, finding the device model by looking for the key whose
 /// value is a hardware address.
 fn nic_from(index: u8, props: &PropString) -> NicSpec {
-    let (model, mac) = props
-        .keys()
-        .find_map(|k| {
-            let v = props.get(k)?;
-            let mac: MacAddress = v.parse().ok()?;
-            Some((k.to_string(), Some(mac)))
-        })
-        .unwrap_or_else(|| ("virtio".to_string(), None));
+    // `virtio=BC:24:…` is what Proxmox writes; `model=virtio,macaddr=…` is
+    // what it accepts and what this driver sends, and a configuration may
+    // still be in that form before Proxmox has rewritten it.
+    let pair = props.keys().find_map(|k| {
+        let mac: MacAddress = props.get(k)?.parse().ok()?;
+        Some((k.to_string(), mac))
+    });
+    let (model, mac) = match (props.get("model"), pair) {
+        (Some(model), pair) => {
+            (model.to_string(), props.get("macaddr").and_then(|v| v.parse().ok()).or(pair.map(|(_, mac)| mac)))
+        }
+        (None, Some((model, mac))) => (model, Some(mac)),
+        (None, None) => ("virtio".to_string(), None),
+    };
     NicSpec {
         index,
         model,
@@ -427,7 +436,11 @@ fn disk_param(disk: &DiskSpec, vmid: u32) -> String {
     if let Some(path) = &disk.mount_path {
         props.set("mp", path);
     }
-    props.set_bool_unless("discard", disk.discard, false);
+    // `discard` is not a flag but an enumeration of `ignore` and `on`, and
+    // Proxmox refuses the `1` every other flag here is written as.
+    if disk.discard {
+        props.set("discard", "on");
+    }
     props.set_bool_unless("ssd", disk.ssd, false);
     props.set_bool_unless("iothread", disk.iothread, false);
     props.set_bool_unless("ro", disk.read_only, false);
@@ -453,12 +466,13 @@ fn allocation_gib(bytes: u64) -> u64 {
 fn nic_param(nic: &NicSpec) -> String {
     let mut props = PropString::new();
     let model = if nic.model.is_empty() { "virtio" } else { &nic.model };
-    // The model is the key, and the address is its value. Leaving the value
-    // empty asks Proxmox to generate one.
-    match nic.mac {
-        Some(mac) => props.set(model, mac),
-        None => props.set(model, ""),
-    };
+    // Written as a pair rather than as `virtio=<mac>`: an interface created
+    // without an address needs Proxmox to generate one, and `virtio=` with
+    // nothing after it is refused.
+    props.set("model", model);
+    if let Some(mac) = nic.mac {
+        props.set("macaddr", mac);
+    }
     if !nic.bridge.is_empty() {
         props.set("bridge", &nic.bridge);
     }
@@ -733,7 +747,37 @@ mod tests {
             ..Default::default()
         };
         let params = spec_params(&spec, 101, None);
-        assert_eq!(param(&params, "net0"), Some("virtio=,bridge=vmbr0,tag=10"));
+        // Not `virtio=`: Proxmox refuses a model key with no address after it.
+        assert_eq!(param(&params, "net0"), Some("model=virtio,bridge=vmbr0,tag=10"));
+
+        let spec = MachineSpec {
+            networks: vec![NicSpec {
+                index: 0,
+                bridge: "vmbr0".into(),
+                mac: Some("BC:24:11:3A:4F:01".parse().unwrap()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let params = spec_params(&spec, 101, None);
+        assert_eq!(param(&params, "net0"), Some("model=virtio,macaddr=BC:24:11:3A:4F:01,bridge=vmbr0"));
+    }
+
+    #[test]
+    fn an_interface_reads_back_whichever_way_it_was_written() {
+        // What Proxmox writes.
+        let short = nic_from(0, &PropString::parse("virtio=BC:24:11:3A:4F:01,bridge=vmbr0"));
+        // What this driver sends, before Proxmox has rewritten it.
+        let long = nic_from(0, &PropString::parse("model=virtio,macaddr=BC:24:11:3A:4F:01,bridge=vmbr0"));
+        assert_eq!(short.model, "virtio");
+        assert_eq!(long.model, "virtio");
+        assert_eq!(short.mac, long.mac);
+        assert_eq!(short.mac.unwrap().to_string(), "BC:24:11:3A:4F:01");
+
+        // An interface Proxmox has not given an address yet.
+        let fresh = nic_from(0, &PropString::parse("model=e1000,bridge=vmbr1"));
+        assert_eq!(fresh.model, "e1000");
+        assert!(fresh.mac.is_none());
     }
 
     #[test]
