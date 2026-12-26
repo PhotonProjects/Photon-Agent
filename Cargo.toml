@@ -44,7 +44,7 @@ rustls-native-certs = "0.8"
 # version axum already uses, so only one copy of tungstenite is linked in.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 # Automatic TLS certificates (--auto-tls). HTTP goes through reqwest.
-instant-acme = { version = "0.8", default-features = false, features = ["ring", "rcgen"] }
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "rcgen", "hyper-rustls"] }
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }

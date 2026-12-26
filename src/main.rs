@@ -11,7 +11,9 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod acme;
 mod banner;
+mod cli;
 mod config;
 mod hypervisor;
 mod jwt;
@@ -32,18 +34,6 @@ fn main() -> std::process::ExitCode {
     // Must run before any other thread exists (see its safety note).
     utils::tune_allocator();
     utils::init_crypto();
-
-    banner::print(VERSION);
-    let path = config::path();
-    match config::Config::load(&path) {
-        Ok(cfg) => {
-            println!("  configuration: {}", path.display());
-            println!("  hypervisor:    {} at {}", cfg.hypervisor.driver, cfg.hypervisor.proxmox.endpoint);
-            std::process::ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("\x1b[1;31merror:\x1b[0m {e:#}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    utils::mark_start();
+    cli::main()
 }
