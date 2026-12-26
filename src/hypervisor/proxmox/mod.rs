@@ -600,7 +600,20 @@ impl Hypervisor for Driver {
         r.template = raw_bool(&cfg, "template");
         r.tags = raw_str(&cfg, "tags");
         r.lock = raw_str(&cfg, "lock");
-        Ok(self.machine_from(&r, id.clone(), &cfg))
+        let mut machine = self.machine_from(&r, id.clone(), &cfg);
+        // The raw cloud-init documents are files beside the configuration,
+        // and a specification read without them would take them away when it
+        // was written back.
+        if let Some(custom) = raw_str(&cfg, "cicustom").filter(|c| !c.is_empty()) {
+            let documents = snippets::read(&custom, &self.client).await;
+            if documents.any() {
+                let ci = machine.spec.cloud_init.get_or_insert_with(Default::default);
+                ci.user_data = documents.user;
+                ci.vendor_data = documents.vendor;
+                ci.network_data = documents.network;
+            }
+        }
+        Ok(machine)
     }
 
     async fn create(&self, req: &CreateRequest) -> Result<(MachineId, TaskRef)> {
@@ -691,7 +704,12 @@ impl Hypervisor for Driver {
         let spec = &keep_hardware_addresses(spec, &current, id.kind);
         let (mut params, mut removed) = match id.kind {
             MachineKind::Qemu => {
-                let seed = (spec.cloud_init.is_some()).then(|| cfg.machines.cloudinit_storage.clone());
+                // A machine that already carries a cloud-init drive keeps the
+                // one it has. Writing the slot again allocates a second
+                // volume and moves the drive to whatever storage the
+                // configuration names today, which no update asked for.
+                let seed = (spec.cloud_init.is_some() && !qemu::has_cloudinit_drive(&current))
+                    .then(|| cfg.machines.cloudinit_storage.clone());
                 let params = qemu::spec_params(spec, id.id, seed.as_deref());
                 let removed = qemu::removed_keys(&current, &params);
                 (params, removed)

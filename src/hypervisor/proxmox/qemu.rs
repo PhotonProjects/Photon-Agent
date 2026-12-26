@@ -39,6 +39,28 @@ const BUSES: [(&str, DiskBus); 4] =
 const CLOUDINIT_SLOT: &str = "ide2";
 const ISO_SLOT_WITH_CLOUDINIT: &str = "ide0";
 
+/// Whether a volume is the cloud-init seed drive Proxmox generates.
+///
+/// It is named after the machine — `vm-109-cloudinit` — but a file based
+/// storage keeps it as an image in a directory of its own,
+/// `109/vm-109-cloudinit.qcow2`. Reading only the end of the volume would
+/// take that one for an installation image, and writing the specification
+/// back would then try to attach it a second time.
+pub fn is_cloudinit(volume: &str) -> bool {
+    let file = volume.rsplit(['/', ':']).next().unwrap_or(volume);
+    file.split('.').next().unwrap_or(file).ends_with("cloudinit")
+}
+
+/// Whether a machine already carries a cloud-init drive.
+pub fn has_cloudinit_drive(cfg: &RawConfig) -> bool {
+    BUSES.iter().any(|(prefix, _)| {
+        indexed_keys(cfg, prefix)
+            .into_iter()
+            .filter_map(|(_, key)| raw_str(cfg, &key))
+            .any(|value| PropString::parse(&value).bare.is_some_and(|v| is_cloudinit(&v)))
+    })
+}
+
 /// Reads a machine's configuration into the agent's model.
 pub fn to_spec(cfg: &RawConfig) -> MachineSpec {
     let mut spec = MachineSpec {
@@ -379,7 +401,10 @@ pub fn spec_params(spec: &MachineSpec, vmid: u32, cloudinit_storage: Option<&str
         out.push(p(CLOUDINIT_SLOT, format!("{storage}:cloudinit")));
     }
     if let Some(iso) = &spec.os.iso {
-        let slot = if seed.is_some() { ISO_SLOT_WITH_CLOUDINIT } else { CLOUDINIT_SLOT };
+        // Decided by the machine being cloud-init driven at all, not by this
+        // call allocating the drive: one it already has holds the slot just
+        // as firmly.
+        let slot = if spec.cloud_init.is_some() { ISO_SLOT_WITH_CLOUDINIT } else { CLOUDINIT_SLOT };
         out.push(p(slot, format!("{iso},media=cdrom")));
     }
     if let Some(ci) = &spec.cloud_init {
@@ -660,10 +685,30 @@ mod tests {
     }
 
     #[test]
-    fn the_cloudinit_drive_is_not_a_disk_either() {
-        let s = to_spec(&cfg(r#"{"ide2":"local-lvm:vm-101-cloudinit,media=cdrom","scsi0":"local:vm-101-disk-0,size=8G"}"#));
+        fn the_cloudinit_drive_is_not_a_disk_either() {
+        let s =
+            to_spec(&cfg(r#"{"ide2":"local-lvm:vm-101-cloudinit,media=cdrom","scsi0":"local:vm-101-disk-0,size=8G"}"#));
         assert_eq!(s.disks.len(), 1);
         assert_eq!(s.os.iso, None);
+
+        // The same drive on a storage that keeps images as files.
+        let s = to_spec(&cfg(r#"{"ide2":"photon:101/vm-101-cloudinit.qcow2,media=cdrom"}"#));
+        assert_eq!(s.os.iso, None, "a seed drive is not an installation image, whatever it is stored as");
+        assert!(has_cloudinit_drive(&cfg(r#"{"ide2":"photon:101/vm-101-cloudinit.qcow2,media=cdrom"}"#)));
+        assert!(!has_cloudinit_drive(&cfg(r#"{"ide2":"local:iso/debian-13.iso,media=cdrom"}"#)));
+    }
+
+    #[test]
+    fn an_image_keeps_out_of_the_seed_drives_slot_even_when_it_is_already_there() {
+        let spec = MachineSpec {
+            os: OsSpec { iso: Some("local:iso/debian-13.iso".into()), ..Default::default() },
+            cloud_init: Some(CloudInit::default()),
+            ..Default::default()
+        };
+        // No storage to allocate on: the machine already carries the drive.
+        let params = spec_params(&spec, 101, None);
+        assert_eq!(param(&params, "ide0"), Some("local:iso/debian-13.iso,media=cdrom"));
+        assert_eq!(param(&params, "ide2"), None, "the drive it has must not be written over");
     }
 
     #[test]

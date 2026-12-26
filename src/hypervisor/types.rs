@@ -497,6 +497,9 @@ pub struct CloudInit {
     /// the drive. Never read back.
     pub password: Option<String>,
     pub ssh_keys: Vec<String>,
+    /// Host name the guest gives itself. Proxmox has nowhere of its own to
+    /// put this — it builds the guest's host name from the machine's name —
+    /// so it only takes effect through a raw `user-data` document.
     pub hostname: Option<String>,
     pub nameservers: Vec<IpAddr>,
     pub search_domain: Option<String>,

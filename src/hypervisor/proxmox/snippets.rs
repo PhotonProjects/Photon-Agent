@@ -63,6 +63,60 @@ pub async fn write(node: &str, uuid: &str, ci: &CloudInit, client: &Client) -> R
     Ok(Some(parts.join(",")))
 }
 
+/// The raw documents one machine refers to, in the order `cicustom` names
+/// them.
+#[derive(Debug, Default)]
+pub struct Documents {
+    pub user: Option<String>,
+    pub vendor: Option<String>,
+    pub network: Option<String>,
+}
+
+impl Documents {
+    pub fn any(&self) -> bool {
+        self.user.is_some() || self.vendor.is_some() || self.network.is_some()
+    }
+}
+
+/// Reads the documents a machine's `cicustom` points at.
+///
+/// A specification that came back without them would take them away the next
+/// time the Panel wrote it back, the same way an interface sent without its
+/// hardware address would lose it. Read here rather than in the listing: this
+/// costs a call per storage and a file read, which is worth it for one
+/// machine and not for a hundred.
+///
+/// A document that cannot be read is left out rather than failing the whole
+/// read: the machine is still worth reporting, and an unreadable file is the
+/// node's problem, not the Panel's.
+pub async fn read(cicustom: &str, client: &Client) -> Documents {
+    let mut documents = Documents::default();
+    for (kind, storage, relative) in entries(cicustom) {
+        let slot = match kind {
+            "user" => &mut documents.user,
+            "vendor" => &mut documents.vendor,
+            "network" => &mut documents.network,
+            // `meta` is Proxmox's own, and anything else is not ours to read.
+            _ => continue,
+        };
+        let Ok(path) = storage_path(storage, client).await else { continue };
+        *slot = std::fs::read_to_string(path.join(relative)).ok();
+    }
+    documents
+}
+
+/// The kind, storage and file of each document a `cicustom` names.
+fn entries(cicustom: &str) -> Vec<(&str, &str, &str)> {
+    cicustom
+        .split(',')
+        .filter_map(|part| {
+            let (kind, reference) = part.split_once('=')?;
+            let (storage, relative) = reference.split_once(':')?;
+            Some((kind.trim(), storage.trim(), relative.trim()))
+        })
+        .collect()
+}
+
 /// Deletes the documents of a machine. Missing files are not an error: a
 /// machine may never have had any.
 pub async fn remove(node: &str, uuid: &str, client: &Client) {
@@ -81,6 +135,15 @@ pub async fn remove(node: &str, uuid: &str, client: &Client) {
 /// machines never collide on a shared storage, and so an orphan is traceable.
 fn file_name(uuid: &str, kind: &str) -> String {
     format!("photon-{uuid}-{kind}.yml")
+}
+
+/// The directory one storage keeps its files in.
+async fn storage_path(storage: &str, client: &Client) -> Result<PathBuf> {
+    let cfg: StorageConfig = client.get(&format!("/storage/{}", segment(storage))).await?;
+    let path = cfg.path.filter(|p| !p.is_empty()).ok_or_else(|| {
+        HypervisorError::Invalid(format!("the storage {} exposes no directory of its own", cfg.storage))
+    })?;
+    Ok(PathBuf::from(path))
 }
 
 /// Finds a storage that accepts snippets and the directory it keeps them in.
@@ -131,6 +194,19 @@ mod tests {
         assert_eq!(a, "photon-7f1d2e1e-0000-4000-8000-000000000001-user.yml");
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn a_cicustom_says_which_file_holds_which_document() {
+        let parsed = entries("user=local:snippets/a.yml, network=other:snippets/b.yml,meta=local:snippets/c.yml");
+        assert_eq!(parsed, [
+            ("user", "local", "snippets/a.yml"),
+            ("network", "other", "snippets/b.yml"),
+            ("meta", "local", "snippets/c.yml")
+        ]);
+        // Nothing usable is read out of nonsense rather than guessed at.
+        assert!(entries("rubbish").is_empty());
+        assert!(entries("").is_empty());
     }
 
     #[test]
