@@ -3,6 +3,10 @@ Description=Photon Agent (hypervisor node)
 Documentation=https://github.com/PhotonProjects/Photon-Agent
 After=network-online.target pve-cluster.service
 Wants=network-online.target
+# A node that cannot reach its hypervisor yet is retried, but a crash loop is
+# given up on rather than hammering the API.
+StartLimitIntervalSec=180
+StartLimitBurst=30
 
 [Service]
 Type=notify
@@ -12,8 +16,6 @@ WorkingDirectory=/etc/photon
 ExecStart=/usr/local/bin/photon-agent
 Restart=on-failure
 RestartSec=5s
-StartLimitInterval=180
-StartLimitBurst=30
 LimitNOFILE=65536
 TimeoutStopSec=30
 KillMode=mixed

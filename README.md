@@ -355,7 +355,8 @@ In the other direction, the agent authenticates to the Panel with
   available with `--features mimalloc`, at about 10 MiB of extra RSS at idle.
 - TLS uses rustls/ring; there is no OpenSSL, and no system library beyond the
   C library is needed at runtime.
-- The release profile uses fat LTO, one codegen unit and stripped symbols.
+- The release profile uses fat LTO, one codegen unit and stripped symbols. The
+  amd64 binary is about 10 MiB, with nothing else to install beside it.
 
 ## Comparison with other agents
 
