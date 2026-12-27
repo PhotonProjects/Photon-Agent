@@ -139,9 +139,9 @@ pub struct CreateRequest {
     /// Node to create it on. `None` means the node this agent runs on.
     #[serde(default)]
     pub node: Option<String>,
-    /// Numeric identifier to use. `None` asks the hypervisor for a free one.
+    /// Identifier to use on the hypervisor. `None` asks it for a free one.
     #[serde(default)]
-    pub id: Option<u32>,
+    pub id: Option<NativeId>,
     #[serde(default)]
     pub source: CreateSource,
     #[serde(default)]
@@ -169,7 +169,7 @@ pub struct CloneOptions {
     /// Identifier the Panel will know the copy by.
     pub uuid: String,
     #[serde(default)]
-    pub id: Option<u32>,
+    pub id: Option<NativeId>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -277,8 +277,10 @@ pub trait Hypervisor: Send + Sync + 'static {
     async fn bridges(&self, node: &str) -> Result<Vec<Bridge>>;
     /// Processor models the guests may be given.
     async fn cpu_models(&self, node: &str) -> Result<Vec<String>>;
-    /// A numeric identifier that is free right now.
-    async fn next_id(&self) -> Result<u32>;
+    /// An identifier no machine holds right now: the next free number on a
+    /// hypervisor that numbers its guests, a free name on one that names
+    /// them.
+    async fn next_id(&self) -> Result<NativeId>;
 
     // --- machines ----------------------------------------------------------
 
@@ -335,7 +337,7 @@ pub trait Hypervisor: Send + Sync + 'static {
 
     /// Archives held on every storage that accepts backups, optionally only
     /// those of one machine.
-    async fn backups(&self, machine: Option<u32>) -> Result<Vec<Backup>>;
+    async fn backups(&self, machine: Option<&NativeId>) -> Result<Vec<Backup>>;
     async fn backup_create(&self, id: &MachineId, opts: &BackupOptions) -> Result<TaskRef>;
     async fn backup_delete(&self, backup: &Backup) -> Result<()>;
     async fn backup_restore(&self, id: &MachineId, opts: &RestoreOptions) -> Result<TaskRef>;
@@ -486,7 +488,7 @@ dispatch! {
     volumes(node: &str, storage: &str, content: Option<&str>) -> Vec<Volume>;
     bridges(node: &str) -> Vec<Bridge>;
     cpu_models(node: &str) -> Vec<String>;
-    next_id() -> u32;
+    next_id() -> NativeId;
 
     list() -> Vec<Machine>;
     discover() -> Vec<Machine>;
@@ -511,7 +513,7 @@ dispatch! {
     snapshot_delete(id: &MachineId, name: &str) -> TaskRef;
     snapshot_rollback(id: &MachineId, name: &str) -> TaskRef;
 
-    backups(machine: Option<u32>) -> Vec<Backup>;
+    backups(machine: Option<&NativeId>) -> Vec<Backup>;
     backup_create(id: &MachineId, opts: &BackupOptions) -> TaskRef;
     backup_delete(backup: &Backup) -> ();
     backup_restore(id: &MachineId, opts: &RestoreOptions) -> TaskRef;

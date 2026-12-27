@@ -25,7 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::hypervisor::{
     Backend, Backup, BackupOptions, CloneOptions, ConsoleEndpoint, ConsoleKind, CreateRequest, DeleteOptions,
     GuestInterface, HypervisorError, Machine, MachineId, MachineSpec, MachineState, MachineStats, MigrateOptions,
-    PowerAction, RestoreOptions, Result, Snapshot, SnapshotOptions, TaskRef,
+    NativeId, PowerAction, RestoreOptions, Result, Snapshot, SnapshotOptions, TaskRef,
 };
 use crate::network::Network;
 use crate::remote::{Activity, BackupReport, Client, ProvisionReport, StateChange};
@@ -220,14 +220,17 @@ impl Manager {
         let result = self.create_inner(request).await;
         match &result {
             Ok(machine) => {
-                self.report_provision(&request.uuid, &ProvisionReport::success(&machine.id.node, machine.id.id));
+                self.report_provision(
+                    &request.uuid,
+                    &ProvisionReport::success(&machine.id.node, machine.id.id.clone()),
+                );
                 self.record(
                     Activity::new("machine.created")
                         .machine(&request.uuid)
                         .user(actor.user.clone())
                         .from(actor.ip.clone())
                         .with("kind", request.kind.as_str())
-                        .with("id", machine.id.id),
+                        .with("id", machine.id.id.clone()),
                 );
             }
             Err(e) => self.report_provision(&request.uuid, &ProvisionReport::failure(e)),
@@ -295,7 +298,7 @@ impl Manager {
         if opts.keep_backups || !crate::config::get().backups.remove_on_machine_delete {
             return;
         }
-        let archives = match self.hypervisor.backups(Some(id.id)).await {
+        let archives = match self.hypervisor.backups(Some(&id.id)).await {
             Ok(archives) => archives,
             Err(e) => {
                 tracing::warn!(machine = %id, error = %e, "unable to list the backups of a deleted machine");
@@ -506,7 +509,7 @@ impl Manager {
             Some(uuid) => Some(self.resolve(uuid).await?.id),
             None => None,
         };
-        self.hypervisor.backups(machine).await
+        self.hypervisor.backups(machine.as_ref()).await
     }
 
     /// Takes a backup and tells the Panel how it went.
@@ -521,7 +524,7 @@ impl Manager {
             Ok(_) => {
                 // The archive is whatever the storage now holds most recently
                 // for this machine; the hypervisor names it, not the agent.
-                let archive = self.latest_backup(id.id).await;
+                let archive = self.latest_backup(&id.id).await;
                 self.report_backup(
                     uuid,
                     &archive
@@ -552,7 +555,7 @@ impl Manager {
         self.backup_slots.acquire().await.expect("the backup semaphore is never closed")
     }
 
-    async fn latest_backup(&self, machine: u32) -> Option<Backup> {
+    async fn latest_backup(&self, machine: &NativeId) -> Option<Backup> {
         self.hypervisor.backups(Some(machine)).await.ok()?.into_iter().max_by_key(|b| b.created)
     }
 
@@ -748,7 +751,7 @@ mod tests {
 
     fn machine_with(networks: Vec<NicSpec>, cloud_init: Option<CloudInit>) -> Machine {
         Machine {
-            id: MachineId { uuid: "m1".into(), node: "pve".into(), id: 101, kind: MachineKind::Qemu },
+            id: MachineId { uuid: "m1".into(), node: "pve".into(), id: 101.into(), kind: MachineKind::Qemu },
             name: "test".into(),
             state: MachineState::Stopped,
             uptime: 0,

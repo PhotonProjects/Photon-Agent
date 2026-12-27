@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::hypervisor::{Backup, GuestInterface, HypervisorError, Machine, MachineKind, Result, Snapshot};
+use crate::hypervisor::{Backup, GuestInterface, HypervisorError, Machine, MachineKind, NativeId, Result, Snapshot};
 use crate::machine::{Actor, Manager};
 use crate::remote::Activity;
 
@@ -38,7 +38,7 @@ pub struct ImportRequest {
     pub uuid: String,
     /// The hypervisor's own number for the guest, as `GET
     /// /api/machines/importable` reports it.
-    pub id: u32,
+    pub id: NativeId,
     /// Node it lives on. `None` means the node this agent runs on.
     #[serde(default)]
     pub node: Option<String>,
@@ -109,7 +109,7 @@ impl Manager {
 
         let (snapshots, backups, interfaces) = tokio::join!(
             self.hypervisor().snapshots(&id),
-            self.hypervisor().backups(Some(id.id)),
+            self.hypervisor().backups(Some(&id.id)),
             self.hypervisor().guest_interfaces(&id),
         );
         self.record(
@@ -119,7 +119,7 @@ impl Manager {
                 .from(actor.ip.clone())
                 .with("kind", id.kind.as_str())
                 .with("node", id.node.clone())
-                .with("id", id.id),
+                .with("id", id.id.clone()),
         );
         tracing::info!(machine = %id, name = %machine.name, "took over a machine that already existed");
 
@@ -150,7 +150,7 @@ impl Manager {
                 "the machine {} is already linked, as {}",
                 taken.id, taken.id.uuid
             ))),
-            None => Err(HypervisorError::not_found("machine", request.id)),
+            None => Err(HypervisorError::not_found("machine", &request.id)),
         }
     }
 
@@ -181,7 +181,7 @@ impl Manager {
                 .machine(uuid)
                 .user(actor.user.clone())
                 .from(actor.ip.clone())
-                .with("id", id.id),
+                .with("id", id.id.clone()),
         );
         tracing::info!(machine = %id, "stopped managing a machine, leaving it as it was");
         Ok(machine)
@@ -230,7 +230,7 @@ mod tests {
 
     fn machine(node: &str, id: u32, kind: MachineKind) -> Machine {
         Machine {
-            id: MachineId { uuid: String::new(), node: node.into(), id, kind },
+            id: MachineId { uuid: String::new(), node: node.into(), id: id.into(), kind },
             name: "mail".into(),
             state: MachineState::Running,
             uptime: 86_400,
@@ -242,7 +242,7 @@ mod tests {
     }
 
     fn request(id: u32, node: Option<&str>) -> ImportRequest {
-        ImportRequest { uuid: "m1".into(), id, node: node.map(str::to_string), kind: None }
+        ImportRequest { uuid: "m1".into(), id: id.into(), node: node.map(str::to_string), kind: None }
     }
 
     #[test]

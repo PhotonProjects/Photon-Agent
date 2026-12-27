@@ -90,7 +90,7 @@ async fn pass(manager: &Arc<Manager>) -> anyhow::Result<()> {
         if !wanted.iter().any(|d| d.uuid == machine.id.uuid) {
             // Never deleted automatically: a Panel that cannot see its own
             // database would otherwise take the node with it.
-            tracing::debug!(machine = %machine.id.uuid, id = machine.id.id, "this node has a machine the panel does not know");
+            tracing::debug!(machine = %machine.id.uuid, id = %machine.id.id, "this node has a machine the panel does not know");
         }
     }
     Ok(())
@@ -177,7 +177,7 @@ mod tests {
 
     fn machine(state: MachineState) -> Machine {
         Machine {
-            id: MachineId { uuid: "m1".into(), node: "pve".into(), id: 101, kind: MachineKind::Qemu },
+            id: MachineId { uuid: "m1".into(), node: "pve".into(), id: 101.into(), kind: MachineKind::Qemu },
             name: "test".into(),
             state,
             uptime: 0,
@@ -194,7 +194,7 @@ mod tests {
             name: "test".into(),
             kind: MachineKind::Qemu,
             node: String::new(),
-            id: Some(101),
+            id: Some(101.into()),
             desired_state: desired,
             suspended,
             spec: MachineSpec::default(),

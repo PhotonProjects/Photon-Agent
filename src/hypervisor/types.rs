@@ -85,6 +85,113 @@ impl fmt::Display for MachineState {
     }
 }
 
+/// What a hypervisor calls a machine, in its own vocabulary.
+///
+/// Proxmox numbers its guests and reuses the numbers; Incus and libvirt name
+/// theirs. Modelling this as a number was the first thing a second driver
+/// broke, so it is a string that remembers whether it was written as a
+/// number: a Proxmox node still sends and receives `"id": 110`, an Incus node
+/// `"id": "web-01"`, and nothing above the driver has to care which.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct NativeId(String);
+
+impl NativeId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The identifier as a number, for a hypervisor whose own API insists on
+    /// one. `None` when it was never a number to begin with.
+    pub fn number(&self) -> Option<u32> {
+        self.0.parse().ok()
+    }
+}
+
+impl From<u32> for NativeId {
+    fn from(value: u32) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<&str> for NativeId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for NativeId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<NativeId> for serde_json::Value {
+    /// Keeps the shape [`NativeId::serialize`] gives it, for the audit log.
+    fn from(id: NativeId) -> Self {
+        match id.number() {
+            Some(n) => n.into(),
+            None => id.0.into(),
+        }
+    }
+}
+
+impl fmt::Display for NativeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for NativeId {
+    /// A number stays a number on the wire.
+    ///
+    /// The Panel and the agent's own test scripts read a Proxmox machine's
+    /// identifier as JSON number, and turning every one of them into a string
+    /// to accommodate hypervisors that name their machines would break them
+    /// for no gain.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.number() {
+            Some(n) => serializer.serialize_u32(n),
+            None => serializer.serialize_str(&self.0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NativeId {
+    /// Accepts both, so a Panel that has always sent numbers keeps working
+    /// and one driving Incus can send names.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = NativeId;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a machine identifier: a number or a name")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<NativeId, E> {
+                Ok(NativeId(v.to_string()))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<NativeId, E> {
+                Ok(NativeId(v.to_string()))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<NativeId, E> {
+                Ok(NativeId(v.to_string()))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// Where a machine lives on the hypervisor.
 ///
 /// `uuid` is the Panel's identifier and the only one the Panel ever sends;
@@ -93,7 +200,7 @@ impl fmt::Display for MachineState {
 pub struct MachineId {
     pub uuid: String,
     pub node: String,
-    pub id: u32,
+    pub id: NativeId,
     pub kind: MachineKind,
 }
 
@@ -589,9 +696,9 @@ pub struct Backup {
     /// Identifier the storage knows it by, opaque to the Panel.
     pub id: String,
     pub storage: String,
-    /// Numeric identifier of the machine it was taken from, which may no
-    /// longer exist.
-    pub machine_id: u32,
+    /// Identifier of the machine it was taken from, which may no longer
+    /// exist.
+    pub machine_id: NativeId,
     pub kind: MachineKind,
     /// Unix timestamp.
     pub created: i64,
@@ -649,7 +756,7 @@ pub struct Volume {
     pub size: u64,
     pub format: Option<String>,
     /// Machine the volume belongs to, for disks and backups.
-    pub machine_id: Option<u32>,
+    pub machine_id: Option<NativeId>,
     pub created: Option<i64>,
     pub notes: Option<String>,
     pub protected: bool,
@@ -679,7 +786,7 @@ pub struct Bridge {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MachineStats {
     pub uuid: String,
-    pub id: u32,
+    pub id: NativeId,
     pub node: String,
     pub state: MachineState,
     /// Fraction of the machine's own processors in use, `0.0` to `1.0`.
@@ -981,6 +1088,27 @@ impl<'de> Deserialize<'de> for MacAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_identifier_is_whatever_its_hypervisor_calls_it() {
+        // A hypervisor that numbers its guests sends and receives numbers,
+        // before and after this type existed.
+        let numbered: NativeId = serde_json::from_str("110").expect("a number is an identifier");
+        assert_eq!(numbered.number(), Some(110));
+        assert_eq!(numbered.as_str(), "110");
+        assert_eq!(serde_json::to_string(&numbered).unwrap(), "110", "and goes back out as one");
+        assert_eq!(numbered, NativeId::from(110u32));
+
+        // One that names them sends names, which stay names.
+        let named: NativeId = serde_json::from_str("\"web-01\"").expect("a name is an identifier");
+        assert_eq!(named.number(), None);
+        assert_eq!(serde_json::to_string(&named).unwrap(), "\"web-01\"");
+
+        // A number written as a string is still a number: a Panel that quotes
+        // its identifiers must not make a Proxmox node unaddressable.
+        let quoted: NativeId = serde_json::from_str("\"110\"").unwrap();
+        assert_eq!(quoted, numbered);
+    }
 
     #[test]
     fn a_request_folded_onto_a_copy_only_changes_what_it_names() {

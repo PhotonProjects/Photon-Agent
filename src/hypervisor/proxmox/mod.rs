@@ -174,7 +174,7 @@ impl Driver {
         Some(MachineId {
             uuid: r.tags.as_deref().and_then(|t| self.uuid_from_tags(t)).unwrap_or_default(),
             node: r.node.clone()?,
-            id: u32::try_from(r.vmid?).ok()?,
+            id: u32::try_from(r.vmid?).ok()?.into(),
             kind: if r.kind == "lxc" { MachineKind::Container } else { MachineKind::Qemu },
         })
     }
@@ -242,6 +242,12 @@ impl Driver {
         all.join(";")
     }
 
+    /// The next free guest number, which is what Proxmox calls an identifier.
+    async fn next_number(&self) -> Result<u32> {
+        let id: String = self.client.get("/cluster/nextid").await?;
+        id.trim().parse().map_err(|_| HypervisorError::Decode(format!("the hypervisor offered {id} as a free id")))
+    }
+
     /// Starts a machine and waits only for the hypervisor to accept the
     /// request, not for the guest to finish booting.
     async fn start(&self, id: &MachineId) -> Result<()> {
@@ -277,6 +283,21 @@ fn already_there(error: &HypervisorError, action: PowerAction) -> bool {
 /// random identifier — the same source Proxmox itself uses — and keeps the
 /// block, so an address the agent generated is indistinguishable from one the
 /// node did.
+/// A machine identifier as a Proxmox guest number.
+///
+/// Proxmox addresses every guest by a number between 100 and 999999999, so a
+/// Panel that asks for a machine called `web-01` on a Proxmox node is asking
+/// for something the hypervisor cannot express, and is told so rather than
+/// having a number invented for it.
+fn number(id: &NativeId) -> Result<u32> {
+    id.number().ok_or_else(|| HypervisorError::Invalid(format!("proxmox numbers its guests, and {id} is not a number")))
+}
+
+/// The guest number of a machine that already exists.
+fn vmid(id: &MachineId) -> Result<u32> {
+    number(&id.id)
+}
+
 fn fresh_address() -> MacAddress {
     let random = uuid::Uuid::new_v4().into_bytes();
     MacAddress([0xBC, 0x24, 0x11, random[0], random[1], random[2]])
@@ -560,7 +581,7 @@ impl Hypervisor for Driver {
                 storage: storage.to_string(),
                 size: v.size.unwrap_or(0),
                 format: v.format,
-                machine_id: v.vmid.map(|i| i as u32),
+                machine_id: v.vmid.map(|i| NativeId::from(i as u32)),
                 created: v.ctime.map(|c| c as i64),
                 notes: v.notes,
                 protected: v.protected.unwrap_or(false),
@@ -607,9 +628,8 @@ impl Hypervisor for Driver {
         Ok(list.into_iter().map(|e| e.name).collect())
     }
 
-    async fn next_id(&self) -> Result<u32> {
-        let id: String = self.client.get("/cluster/nextid").await?;
-        id.trim().parse().map_err(|_| HypervisorError::Decode(format!("the hypervisor offered {id} as a free id")))
+    async fn next_id(&self) -> Result<NativeId> {
+        Ok(NativeId::from(self.next_number().await?))
     }
 
     // --- machines ----------------------------------------------------------
@@ -667,7 +687,7 @@ impl Hypervisor for Driver {
         let mut r: model::Resource = self.client.get(&format!("{}/status/current", self.base(id))).await?;
         r.kind = kind_path(id.kind).to_string();
         r.node = Some(id.node.clone());
-        r.vmid = Some(u64::from(id.id));
+        r.vmid = id.id.number().map(u64::from);
         // The configuration is authoritative for all three, and a container's
         // status does not report them at all.
         r.template = raw_bool(&cfg, "template");
@@ -710,17 +730,17 @@ impl Hypervisor for Driver {
     async fn create(&self, req: &CreateRequest) -> Result<(MachineId, TaskRef)> {
         let cfg = config::get();
         let node = req.node.clone().unwrap_or_else(|| self.node.clone());
-        let vmid = match req.id {
-            Some(id) => id,
-            None => self.next_id().await?,
+        let vmid = match &req.id {
+            Some(given) => number(given)?,
+            None => self.next_number().await?,
         };
-        let id = MachineId { uuid: req.uuid.clone(), node: node.clone(), id: vmid, kind: req.kind };
+        let id = MachineId { uuid: req.uuid.clone(), node: node.clone(), id: vmid.into(), kind: req.kind };
 
         // A clone is its own endpoint on the source machine, not a creation.
         if let CreateSource::Clone { from, full, storage, snapshot } = &req.source {
             let opts = CloneOptions {
                 uuid: req.uuid.clone(),
-                id: Some(vmid),
+                id: Some(vmid.into()),
                 name: Some(req.spec.name.clone()).filter(|n| !n.is_empty()),
                 full: *full,
                 storage: storage.clone(),
@@ -830,7 +850,7 @@ impl Hypervisor for Driver {
                 // configuration names today, which no update asked for.
                 let seed = (spec.cloud_init.is_some() && !qemu::has_cloudinit_drive(&current))
                     .then(|| cfg.machines.cloudinit_storage.clone());
-                let params = qemu::spec_params(spec, id.id, seed.as_deref());
+                let params = qemu::spec_params(spec, vmid(id)?, seed.as_deref());
                 let removed = qemu::removed_keys(&current, &params);
                 (params, removed)
             }
@@ -903,9 +923,9 @@ impl Hypervisor for Driver {
     }
 
     async fn clone_machine(&self, id: &MachineId, opts: &CloneOptions) -> Result<(MachineId, TaskRef)> {
-        let newid = match opts.id {
-            Some(v) => v,
-            None => self.next_id().await?,
+        let newid = match &opts.id {
+            Some(given) => number(given)?,
+            None => self.next_number().await?,
         };
         let target_node = opts.target_node.clone().unwrap_or_else(|| id.node.clone());
         let mut params = vec![p("newid", newid), p("full", u8::from(opts.full))];
@@ -926,7 +946,7 @@ impl Hypervisor for Driver {
             params.push(p("target", &target_node));
         }
         let upid: String = self.client.post(&format!("{}/clone", self.base(id)), &params).await?;
-        let copy = MachineId { uuid: opts.uuid.clone(), node: target_node.clone(), id: newid, kind: id.kind };
+        let copy = MachineId { uuid: opts.uuid.clone(), node: target_node.clone(), id: newid.into(), kind: id.kind };
         tracing::info!(source = %id, copy = %copy, full = opts.full, "cloning a machine");
         let task = task(&target_node, upid);
 
@@ -1111,7 +1131,7 @@ impl Hypervisor for Driver {
 
     // --- backups -----------------------------------------------------------
 
-    async fn backups(&self, machine: Option<u32>) -> Result<Vec<Backup>> {
+    async fn backups(&self, machine: Option<&NativeId>) -> Result<Vec<Backup>> {
         let mut out = Vec::new();
         for node in self.nodes().await? {
             for storage in self.storages_accepting(&node, "backup").await? {
@@ -1126,7 +1146,7 @@ impl Hypervisor for Driver {
                 };
                 for v in volumes {
                     let Some(vmid) = v.machine_id else { continue };
-                    if machine.is_some_and(|m| m != vmid) {
+                    if machine.is_some_and(|m| *m != vmid) {
                         continue;
                     }
                     out.push(Backup {
@@ -1160,7 +1180,7 @@ impl Hypervisor for Driver {
         let cfg = config::get();
         let storage = opts.storage.clone().unwrap_or_else(|| cfg.backups.storage.clone());
         let mut params = vec![
-            p("vmid", id.id),
+            p("vmid", &id.id),
             p("storage", &storage),
             p("mode", opts.mode.clone().unwrap_or_else(|| cfg.backups.mode.clone())),
             // The agent manages retention itself; vzdump must not delete
@@ -1218,7 +1238,7 @@ impl Hypervisor for Driver {
             return Err(HypervisorError::Conflict(format!("the machine {} must be stopped to restore it", id.uuid)));
         }
         let mut params = restore_params(id.kind, &opts.backup);
-        params.push(p("vmid", id.id));
+        params.push(p("vmid", &id.id));
         params.push(p("tags", self.tags_param(&id.uuid, &machine.tags)));
         match &opts.storage {
             Some(storage) => params.push(p("storage", storage)),
@@ -1442,8 +1462,8 @@ mod tests {
     #[test]
     fn paths_name_the_right_endpoint_for_each_kind() {
         let d = driver();
-        let vm = MachineId { uuid: "u".into(), node: "pve1".into(), id: 101, kind: MachineKind::Qemu };
-        let ct = MachineId { uuid: "u".into(), node: "pve1".into(), id: 200, kind: MachineKind::Container };
+        let vm = MachineId { uuid: "u".into(), node: "pve1".into(), id: 101.into(), kind: MachineKind::Qemu };
+        let ct = MachineId { uuid: "u".into(), node: "pve1".into(), id: 200.into(), kind: MachineKind::Container };
         assert_eq!(d.base(&vm), "/nodes/pve1/qemu/101");
         assert_eq!(d.base(&ct), "/nodes/pve1/lxc/200");
     }
@@ -1492,7 +1512,7 @@ mod tests {
         // It can still be addressed, which is what makes it importable: the
         // Panel is shown where it is, and it has no identifier yet.
         let address = d.address_of(&theirs).expect("an unclaimed guest still has a place");
-        assert_eq!(address.id, 100);
+        assert_eq!(address.id, 100.into());
         assert_eq!(address.kind, MachineKind::Container);
         assert_eq!(address.uuid, "");
     }
@@ -1676,7 +1696,7 @@ mod tests {
             tags: Some("production;photon-abc".into()),
             lock: None,
         };
-        let id = MachineId { uuid: "abc".into(), node: "pve1".into(), id: 101, kind: MachineKind::Qemu };
+        let id = MachineId { uuid: "abc".into(), node: "pve1".into(), id: 101.into(), kind: MachineKind::Qemu };
         let m = d.machine_from(&r, id, &cfg);
         assert_eq!(m.tags, vec!["production".to_string()]);
         assert_eq!(m.state, MachineState::Running);

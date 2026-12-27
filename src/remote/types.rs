@@ -9,7 +9,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hypervisor::{
-    Bridge, Capabilities, CreateSource, HypervisorInfo, MachineKind, MachineSpec, MachineState, NodeStatus, Storage,
+    Bridge, Capabilities, CreateSource, HypervisorInfo, MachineKind, MachineSpec, MachineState, NativeId, NodeStatus,
+    Storage,
 };
 
 /// One page of a Panel listing.
@@ -65,7 +66,7 @@ pub struct RawMachineData {
     pub node: String,
     /// Numeric identifier, once the machine exists.
     #[serde(default)]
-    pub id: Option<u32>,
+    pub id: Option<NativeId>,
     /// State the Panel expects the machine to be in. `None` leaves it alone,
     /// which is what a machine a user is driving by hand needs.
     #[serde(default)]
@@ -107,7 +108,7 @@ pub struct ProvisionReport {
     /// Identifier the hypervisor gave it, which the Panel stores so a later
     /// call does not have to search for the machine.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<u32>,
+    pub id: Option<NativeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Why it failed, in the words the hypervisor used.
@@ -116,7 +117,7 @@ pub struct ProvisionReport {
 }
 
 impl ProvisionReport {
-    pub fn success(node: &str, id: u32) -> Self {
+    pub fn success(node: &str, id: NativeId) -> Self {
         Self { successful: true, id: Some(id), node: Some(node.to_string()), error: String::new() }
     }
 
@@ -234,7 +235,7 @@ mod tests {
         let m: RawMachineData = serde_json::from_str(raw).unwrap();
         match m.source {
             CreateSource::Clone { from, full, .. } => {
-                assert_eq!(from.id, 101);
+                assert_eq!(from.id, 101.into(), "a number the panel sent is still a number here");
                 assert!(full);
             }
             other => panic!("expected a clone, got {other:?}"),
@@ -249,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_report_leaves_out_what_it_has_nothing_to_say_about() {
-        let body = serde_json::to_string(&ProvisionReport::success("pve", 120)).unwrap();
+        let body = serde_json::to_string(&ProvisionReport::success("pve", 120.into())).unwrap();
         assert!(!body.contains("error"), "{body}");
         let body = serde_json::to_string(&ProvisionReport::failure("storage is full")).unwrap();
         assert!(body.contains("storage is full"));

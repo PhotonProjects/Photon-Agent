@@ -108,7 +108,7 @@ pub async fn post_import(
     if request.uuid.trim().is_empty() {
         return Err(ApiError::bad_request("A machine must be given a uuid."));
     }
-    if request.id == 0 {
+    if request.id.is_empty() || request.id.number() == Some(0) {
         return Err(ApiError::bad_request("The guest to import must be named by its hypervisor id."));
     }
     let actor = actor(&headers, peer);
