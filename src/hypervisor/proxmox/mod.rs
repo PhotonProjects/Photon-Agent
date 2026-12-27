@@ -384,6 +384,27 @@ fn keep_hardware_addresses(spec: &MachineSpec, current: &RawConfig, kind: Machin
     spec
 }
 
+/// Tells the Panel that a guest cannot be asked, rather than that the node
+/// broke.
+///
+/// Proxmox answers 500 when the machine is stopped and when the agent inside
+/// it is absent, not installed or still starting. The generic mapping would
+/// turn both into a bad gateway — which reads as a failing node and is worth
+/// waking someone for. Nothing is failing: the machine simply cannot answer
+/// right now, which is a fact about its state and belongs with the other
+/// refusals the state causes.
+fn cannot_be_asked(error: HypervisorError) -> HypervisorError {
+    let HypervisorError::Api { message, .. } = &error else { return error };
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("guest agent is not running") {
+        return HypervisorError::Conflict("the QEMU guest agent is not running in this machine".into());
+    }
+    if lower.contains("is not running") {
+        return HypervisorError::Conflict("this machine is not running, so its guest has nothing to report".into());
+    }
+    error
+}
+
 /// One container interface, as the host reads it off the veth pair.
 ///
 /// The addresses come with their prefix length, which belongs to the
@@ -1395,12 +1416,15 @@ impl Hypervisor for Driver {
         // interfaces are veth pairs the host holds the other end of, and
         // Proxmox reads the addresses off them itself.
         if id.kind == MachineKind::Container {
-            let found: Vec<model::ContainerInterface> =
+            // A container that is not running has no veth pair for the host
+            // to read, and Proxmox says so with a null rather than an error:
+            // that is an empty list, not an answer that failed to parse.
+            let found: Option<Vec<model::ContainerInterface>> =
                 self.client.get(&format!("{}/interfaces", self.base(id))).await?;
-            return Ok(found.into_iter().map(container_interface).collect());
+            return Ok(found.unwrap_or_default().into_iter().map(container_interface).collect());
         }
         let path = format!("{}/agent/network-get-interfaces", self.base(id));
-        let answer: model::GuestInterfaces = self.client.get(&path).await?;
+        let answer: model::GuestInterfaces = self.client.get(&path).await.map_err(cannot_be_asked)?;
         Ok(answer
             .result
             .into_iter()
@@ -1715,6 +1739,19 @@ mod tests {
     fn kind_paths_match_the_api() {
         assert_eq!(kind_path(MachineKind::Qemu), "qemu");
         assert_eq!(kind_path(MachineKind::Container), "lxc");
+    }
+
+    #[test]
+    fn a_machine_that_cannot_answer_is_not_a_failing_node() {
+        let absent = HypervisorError::Api { status: 500, message: "QEMU guest agent is not running".into() };
+        assert_eq!(cannot_be_asked(absent).status(), 409);
+
+        let stopped = HypervisorError::Api { status: 500, message: "VM 900 is not running".into() };
+        assert_eq!(cannot_be_asked(stopped).status(), 409);
+
+        // Anything else the node has to say about the call is left as it was.
+        let broken = HypervisorError::Api { status: 500, message: "unable to open /dev/vfio".into() };
+        assert_eq!(cannot_be_asked(broken).status(), 502);
     }
 
     #[test]
