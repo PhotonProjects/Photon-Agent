@@ -39,9 +39,9 @@ pub async fn get_system(State(manager): State<Arc<Manager>>) -> ApiResult<Json<V
 /// dashboard that opened a second after the agent started is better told to
 /// come back than left hanging.
 pub async fn get_utilization(State(stats): State<Arc<Collector>>) -> ApiResult<Json<Value>> {
-    let snapshot = stats
-        .latest()
-        .ok_or_else(|| ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "No metrics have been collected yet."))?;
+    let snapshot = stats.latest().ok_or_else(|| {
+        ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "No metrics have been collected yet.")
+    })?;
     Ok(Json(json!(*snapshot)))
 }
 
@@ -185,10 +185,7 @@ pub async fn list_nodes(State(manager): State<Arc<Manager>>) -> ApiResult<Json<V
     Ok(Json(json!({ "data": hypervisor.nodes().await?, "local": hypervisor.local_node() })))
 }
 
-pub async fn get_node_status(
-    State(manager): State<Arc<Manager>>,
-    Path(node): Path<String>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_node_status(State(manager): State<Arc<Manager>>, Path(node): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(json!(manager.hypervisor().node_status(&node).await?)))
 }
 

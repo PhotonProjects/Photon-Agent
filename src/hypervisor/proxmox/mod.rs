@@ -64,7 +64,11 @@ pub struct Driver {
 
 impl Driver {
     pub fn new(cfg: &config::Config) -> anyhow::Result<Self> {
-        let node = if cfg.hypervisor.proxmox.node.is_empty() { local_node_name() } else { cfg.hypervisor.proxmox.node.clone() };
+        let node = if cfg.hypervisor.proxmox.node.is_empty() {
+            local_node_name()
+        } else {
+            cfg.hypervisor.proxmox.node.clone()
+        };
         Ok(Self {
             client: Client::new(&cfg.hypervisor.proxmox)?,
             node,
@@ -522,20 +526,15 @@ impl Hypervisor for Driver {
             .map(|n| Bridge {
                 // `cidr` is the modern field; older releases only give the
                 // address and the mask separately.
-                address: n
-                    .cidr
-                    .as_deref()
-                    .and_then(|c| c.parse().ok())
-                    .or_else(|| match (n.address.as_deref(), n.netmask.as_deref()) {
+                address: n.cidr.as_deref().and_then(|c| c.parse().ok()).or_else(|| {
+                    match (n.address.as_deref(), n.netmask.as_deref()) {
                         (Some(a), Some(m)) => format!("{a}/{m}").parse().ok().or_else(|| a.parse().ok()),
                         (Some(a), None) => a.parse().ok(),
                         _ => None,
-                    }),
+                    }
+                }),
                 gateway: n.gateway.and_then(|g| g.parse().ok()),
-                ports: n
-                    .bridge_ports
-                    .map(|p| p.split_whitespace().map(str::to_string).collect())
-                    .unwrap_or_default(),
+                ports: n.bridge_ports.map(|p| p.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
                 vlan_aware: n.bridge_vlan_aware.unwrap_or(false),
                 comment: n.comments.filter(|c| !c.trim().is_empty()),
                 active: n.active.unwrap_or(false),
@@ -919,7 +918,7 @@ impl Hypervisor for Driver {
         if action == Suspend && id.kind == MachineKind::Qemu {
             params.push(p("todisk", 1));
         }
-                let upid: Option<String> = match self.client.post(&format!("{}/status/{verb}", self.base(id)), &params).await {
+        let upid: Option<String> = match self.client.post(&format!("{}/status/{verb}", self.base(id)), &params).await {
             Ok(upid) => upid,
             Err(e) if already_there(&e, action) => {
                 tracing::debug!(machine = %id, action = action.as_str(), "the machine is already where it was asked to be");
@@ -972,7 +971,7 @@ impl Hypervisor for Driver {
                 // machine; it is listed so the tree has a root, but it can
                 // neither be deleted nor rolled back to.
                 is_current: s.name == "current",
-                description: s.description.filter(|d| !d.is_empty()),
+                description: model::text(s.description),
                 created: s.snaptime.unwrap_or(0) as i64,
                 with_memory: s.vmstate.unwrap_or(false),
                 parent: s.parent,
@@ -1001,10 +1000,8 @@ impl Hypervisor for Driver {
     }
 
     async fn snapshot_rollback(&self, id: &MachineId, name: &str) -> Result<TaskRef> {
-        let upid: String = self
-            .client
-            .post(&format!("{}/snapshot/{}/rollback", self.base(id), segment(name)), &Params::new())
-            .await?;
+        let upid: String =
+            self.client.post(&format!("{}/snapshot/{}/rollback", self.base(id), segment(name)), &Params::new()).await?;
         tracing::info!(machine = %id, snapshot = name, "rolling back");
         Ok(task(&id.node, upid))
     }
@@ -1117,8 +1114,9 @@ impl Hypervisor for Driver {
         if machine.state.is_running() {
             return Err(HypervisorError::Conflict(format!("the machine {} must be stopped to restore it", id.uuid)));
         }
-        let mut params =
-            vec![p("vmid", id.id), p("archive", &opts.backup), p("force", 1), p("tags", self.tags_param(&id.uuid, &machine.tags))];
+        let mut params = restore_params(id.kind, &opts.backup);
+        params.push(p("vmid", id.id));
+        params.push(p("tags", self.tags_param(&id.uuid, &machine.tags)));
         match &opts.storage {
             Some(storage) => params.push(p("storage", storage)),
             None if id.kind == MachineKind::Container => {
@@ -1131,10 +1129,13 @@ impl Hypervisor for Driver {
         // another node, whose bridges and addresses are not this node's.
         if opts.keep_networks {
             for nic in &machine.spec.networks {
-                params.push((nic.slot(), match id.kind {
-                    MachineKind::Qemu => qemu_nic_param(nic),
-                    MachineKind::Container => lxc_nic_param(nic),
-                }));
+                params.push((
+                    nic.slot(),
+                    match id.kind {
+                        MachineKind::Qemu => qemu_nic_param(nic),
+                        MachineKind::Container => lxc_nic_param(nic),
+                    },
+                ));
             }
         }
         let upid: String =
@@ -1233,10 +1234,8 @@ impl Hypervisor for Driver {
         if t.id.is_empty() {
             return Ok(TaskStatus::finished(t.clone()));
         }
-        let s: model::TaskStatus = self
-            .client
-            .get(&format!("/nodes/{}/tasks/{}/status", segment(&t.node), segment(&t.id)))
-            .await?;
+        let s: model::TaskStatus =
+            self.client.get(&format!("/nodes/{}/tasks/{}/status", segment(&t.node), segment(&t.id))).await?;
         Ok(TaskStatus {
             task: t.clone(),
             kind: s.kind.unwrap_or_default(),
@@ -1250,11 +1249,7 @@ impl Hypervisor for Driver {
     async fn task_log(&self, t: &TaskRef, start: u64, limit: u64) -> Result<Vec<String>> {
         let lines: Vec<model::TaskLogLine> = self
             .client
-            .get(&format!(
-                "/nodes/{}/tasks/{}/log?start={start}&limit={limit}",
-                segment(&t.node),
-                segment(&t.id)
-            ))
+            .get(&format!("/nodes/{}/tasks/{}/log?start={start}&limit={limit}", segment(&t.node), segment(&t.id)))
             .await?;
         Ok(lines.into_iter().filter_map(|l| l.t).collect())
     }
@@ -1306,7 +1301,7 @@ impl Driver {
             let status = self.task_status(t).await?;
             if !status.running {
                 return match status.failure() {
-                    Some(reason) => Err(client::task_error(&t.id, reason)),
+                    Some(reason) => Err(HypervisorError::task(&t.id, reason)),
                     None => Ok(()),
                 };
             }
@@ -1321,11 +1316,7 @@ impl Driver {
 /// Re-renders one interface for a restore that keeps the current networking.
 fn qemu_nic_param(nic: &NicSpec) -> String {
     let spec = MachineSpec { networks: vec![nic.clone()], ..Default::default() };
-    qemu::spec_params(&spec, 0, None)
-        .into_iter()
-        .find(|(k, _)| k == &nic.slot())
-        .map(|(_, v)| v)
-        .unwrap_or_default()
+    qemu::spec_params(&spec, 0, None).into_iter().find(|(k, _)| k == &nic.slot()).map(|(_, v)| v).unwrap_or_default()
 }
 
 fn lxc_nic_param(nic: &NicSpec) -> String {
@@ -1474,10 +1465,10 @@ mod tests {
         });
         assert_eq!(read.name, "eth0");
         assert!(read.mac.is_some());
-        assert_eq!(read.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(), [
-            "192.168.23.50",
-            "fe80::be24:11ff:fe39:e0c3"
-        ]);
+        assert_eq!(
+            read.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["192.168.23.50", "fe80::be24:11ff:fe39:e0c3"]
+        );
 
         // An interface that has not come up yet is still worth listing.
         let bare = container_interface(model::ContainerInterface {

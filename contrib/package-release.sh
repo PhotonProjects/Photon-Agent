@@ -50,3 +50,4 @@ done
 (cd "$out" && sha256sum photon-agent_* > SHA256SUMS)
 echo "release files in $out:"
 ls -l "$out"
+

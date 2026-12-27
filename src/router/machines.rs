@@ -51,9 +51,7 @@ where
         if body.iter().all(u8::is_ascii_whitespace) {
             return Ok(MaybeJson(T::default()));
         }
-        serde_json::from_slice(&body)
-            .map(MaybeJson)
-            .map_err(|e| ApiError::unprocessable(format!("Invalid body: {e}")))
+        serde_json::from_slice(&body).map(MaybeJson).map_err(|e| ApiError::unprocessable(format!("Invalid body: {e}")))
     }
 }
 
@@ -61,10 +59,7 @@ pub async fn list_machines(State(manager): State<Arc<Manager>>) -> ApiResult<Jso
     Ok(Json(json!({ "data": manager.list().await? })))
 }
 
-pub async fn get_machine(
-    State(manager): State<Arc<Manager>>,
-    Path(machine): Path<String>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_machine(State(manager): State<Arc<Manager>>, Path(machine): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(json!(manager.get(&machine).await?)))
 }
 
@@ -143,10 +138,7 @@ pub async fn post_power(
 /// Served from the collector rather than asked of the hypervisor: a Panel
 /// polling fifty machines must not become fifty calls to the hypervisor every
 /// few seconds.
-pub async fn get_stats(
-    State(stats): State<Arc<Collector>>,
-    Path(machine): Path<String>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_stats(State(stats): State<Arc<Collector>>, Path(machine): Path<String>) -> ApiResult<Json<Value>> {
     let usage = stats
         .machine(&machine)
         .ok_or_else(|| ApiError::not_found("No metrics have been collected for this machine yet."))?;
@@ -239,10 +231,7 @@ pub async fn post_move_disk(
 
 // --- snapshots -------------------------------------------------------------
 
-pub async fn get_snapshots(
-    State(manager): State<Arc<Manager>>,
-    Path(machine): Path<String>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_snapshots(State(manager): State<Arc<Manager>>, Path(machine): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "data": manager.snapshots(&machine).await? })))
 }
 
@@ -291,10 +280,7 @@ pub async fn post_rollback(
 
 // --- backups ---------------------------------------------------------------
 
-pub async fn get_backups(
-    State(manager): State<Arc<Manager>>,
-    Path(machine): Path<String>,
-) -> ApiResult<Json<Value>> {
+pub async fn get_backups(State(manager): State<Arc<Manager>>, Path(machine): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "data": manager.backups(Some(&machine)).await? })))
 }
 

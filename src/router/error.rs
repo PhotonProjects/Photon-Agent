@@ -121,8 +121,7 @@ mod tests {
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
         assert!(missing.message.contains("abc"));
 
-        let busy: ApiError =
-            HypervisorError::Busy { what: "machine 101".into(), reason: "backup".into() }.into();
+        let busy: ApiError = HypervisorError::Busy { what: "machine 101".into(), reason: "backup".into() }.into();
         assert_eq!(busy.status, StatusCode::CONFLICT);
 
         let refused: ApiError = HypervisorError::Invalid("cores must be at least 1".into()).into();

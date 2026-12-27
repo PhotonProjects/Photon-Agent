@@ -94,12 +94,54 @@ pub async fn handler(
     tracing::info!(machine = %machine, kind = kind.as_str(), user = %claims.user, "opened a console");
 
     // `binary` is what noVNC asks for and what the hypervisor speaks.
-    upgrade
-        .protocols(["binary"])
-        .on_upgrade(move |socket| async move {
-            let reason = pump(socket, upstream).await;
-            tracing::info!(machine = %machine, reason, "closed a console");
-        })
+    upgrade.protocols(["binary"]).on_upgrade(move |socket| async move {
+        let reason = pump(socket, upstream).await;
+        drop(slot);
+        tracing::info!(machine = %machine, reason, "closed a console");
+    })
+}
+
+/// One of a machine's console slots, given back when the console closes.
+///
+/// A console holds a websocket open on the hypervisor for as long as it
+/// lasts, so an unbounded number of them is a way to exhaust the node's API.
+/// `machines.max_console_connections` is the ceiling, counted per machine
+/// because one machine's open consoles must not keep another's closed.
+struct ConsoleSlot(String);
+
+static OPEN_CONSOLES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl ConsoleSlot {
+    fn take(machine: &str) -> Option<Self> {
+        Self::take_with(machine, config::get().machines.max_console_connections)
+    }
+
+    /// Takes a slot, or returns `None` when the machine has none left. A
+    /// limit of `0` means no limit rather than no console at all.
+    fn take_with(machine: &str, limit: usize) -> Option<Self> {
+        let mut open = OPEN_CONSOLES.lock().expect("the console counter lock is poisoned");
+        let count = open.entry(machine.to_string()).or_insert(0);
+        if limit > 0 && *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(Self(machine.to_string()))
+    }
+}
+
+impl Drop for ConsoleSlot {
+    fn drop(&mut self) {
+        let mut open = OPEN_CONSOLES.lock().expect("the console counter lock is poisoned");
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = open.entry(self.0.clone()) {
+            *entry.get_mut() -= 1;
+            // The map is keyed by machine, so an entry left at zero for every
+            // machine that ever had a console is a slow leak.
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
 }
 
 /// Which console protocol to open.

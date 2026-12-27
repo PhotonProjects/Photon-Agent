@@ -292,8 +292,11 @@ impl Client {
 
     /// Reports the end of a restoration.
     pub async fn report_restore(&self, backup: &str, successful: bool, error: &str) -> Result<(), RemoteError> {
-        self.post(&format!("/backups/{backup}/restore"), &serde_json::json!({ "successful": successful, "error": error }))
-            .await
+        self.post(
+            &format!("/backups/{backup}/restore"),
+            &serde_json::json!({ "successful": successful, "error": error }),
+        )
+        .await
     }
 
     /// Sends a batch of audit entries.
@@ -361,13 +364,11 @@ mod tests {
 
     #[test]
     fn an_error_is_recognised_by_what_it_is_rather_than_by_its_text() {
-        let not_found =
-            RemoteError::Http { status: StatusCode::NOT_FOUND, code: String::new(), detail: String::new() };
+        let not_found = RemoteError::Http { status: StatusCode::NOT_FOUND, code: String::new(), detail: String::new() };
         assert!(not_found.is_not_found());
         assert!(!not_found.is_unauthorized());
 
-        let refused =
-            RemoteError::Http { status: StatusCode::FORBIDDEN, code: String::new(), detail: String::new() };
+        let refused = RemoteError::Http { status: StatusCode::FORBIDDEN, code: String::new(), detail: String::new() };
         assert!(refused.is_unauthorized());
 
         assert_eq!(RemoteError::Decode("bad".into()).status(), None);

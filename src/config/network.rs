@@ -264,6 +264,7 @@ mod tests {
             domain: String::new(),
             lease_time: None,
             vlan: None,
+            mtu: None,
         }
     }
 

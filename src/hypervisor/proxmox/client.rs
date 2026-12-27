@@ -80,8 +80,6 @@ pub struct Client {
     tls: Arc<rustls::ClientConfig>,
 }
 
-
-
 /// Envelope every Proxmox answer is wrapped in.
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -168,30 +166,25 @@ impl Client {
 
     /// Reads a resource.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.request(reqwest::Method::GET, path, &[]).await
+        self.request(reqwest::Method::GET, path, &Params::new()).await
     }
 
     /// Creates a resource or starts an operation.
-    pub async fn post<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T> {
+    pub async fn post<T: DeserializeOwned>(&self, path: &str, form: &Params) -> Result<T> {
         self.request(reqwest::Method::POST, path, form).await
     }
 
     /// Changes a resource.
-    pub async fn put<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T> {
+    pub async fn put<T: DeserializeOwned>(&self, path: &str, form: &Params) -> Result<T> {
         self.request(reqwest::Method::PUT, path, form).await
     }
 
-    pub async fn delete<T: DeserializeOwned>(&self, path: &str, form: &[(&str, String)]) -> Result<T> {
+    pub async fn delete<T: DeserializeOwned>(&self, path: &str, form: &Params) -> Result<T> {
         self.request(reqwest::Method::DELETE, path, form).await
     }
 
     /// Sends one request, with the timeout from the configuration.
-    async fn request<T: DeserializeOwned>(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        form: &[(&str, String)],
-    ) -> Result<T> {
+    async fn request<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, form: &Params) -> Result<T> {
         let timeout = Duration::from_secs(crate::config::get().hypervisor.timeout);
         let url = format!("{}{}", self.base, path);
         let writes = method != reqwest::Method::GET;
@@ -598,8 +591,10 @@ mod tests {
         assert_eq!(body_error(""), (String::new(), String::new()));
         assert_eq!(body_error(r#"{"data":null}"#), (String::new(), String::new()));
         assert_eq!(body_error("not json at all"), (String::new(), String::new()));
-        assert_eq!(api_error(500, "start failed: QEMU exited with code 1", "").to_string(),
-            "the hypervisor answered 500: start failed: QEMU exited with code 1");
+        assert_eq!(
+            api_error(500, "start failed: QEMU exited with code 1", "").to_string(),
+            "the hypervisor answered 500: start failed: QEMU exited with code 1"
+        );
     }
 
     #[test]

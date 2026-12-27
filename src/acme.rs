@@ -218,21 +218,24 @@ async fn run_order(
     order: &mut instant_acme::Order,
     answers: &Arc<RwLock<std::collections::HashMap<String, String>>>,
 ) -> Result<()> {
-    let mut authorizations = order.authorizations();
-    while let Some(result) = authorizations.next().await {
-        let mut authorization = result.context("unable to read an ACME authorization")?;
-        match authorization.status {
-            AuthorizationStatus::Pending => {}
-            AuthorizationStatus::Valid => continue,
-            other => bail!("the ACME server reported an authorization as {other:?}"),
+    // The stream borrows the order, so it lives in a block of its own: the
+    // poll below needs the order back.
+    {
+        let mut authorizations = order.authorizations();
+        while let Some(result) = authorizations.next().await {
+            let mut authorization = result.context("unable to read an ACME authorization")?;
+            match authorization.status {
+                AuthorizationStatus::Pending => {}
+                AuthorizationStatus::Valid => continue,
+                other => bail!("the ACME server reported an authorization as {other:?}"),
+            }
+            let mut challenge = authorization
+                .challenge(ChallengeType::Http01)
+                .context("the ACME server offered no HTTP-01 challenge")?;
+            answers.write().await.insert(challenge.token.clone(), challenge.key_authorization().as_str().to_string());
+            challenge.set_ready().await.context("unable to tell the ACME server the challenge is ready")?;
         }
-        let mut challenge = authorization
-            .challenge(ChallengeType::Http01)
-            .context("the ACME server offered no HTTP-01 challenge")?;
-        answers.write().await.insert(challenge.token.clone(), challenge.key_authorization().as_str().to_string());
-        challenge.set_ready().await.context("unable to tell the ACME server the challenge is ready")?;
     }
-    drop(authorizations);
 
     let status = order.poll_ready(&RetryPolicy::default()).await.context("the ACME order never became ready")?;
     if status != OrderStatus::Ready {
@@ -306,8 +309,7 @@ async fn spawn_challenge_server(
 /// Writes a file only its owner can read.
 fn write_secret(path: &Path, body: &[u8]) -> Result<()> {
     if let Some(directory) = path.parent() {
-        std::fs::create_dir_all(directory)
-            .with_context(|| format!("unable to create {}", directory.display()))?;
+        std::fs::create_dir_all(directory).with_context(|| format!("unable to create {}", directory.display()))?;
     }
     std::fs::write(path, body).with_context(|| format!("unable to write {}", path.display()))?;
     #[cfg(unix)]

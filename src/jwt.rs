@@ -192,11 +192,7 @@ pub fn authorize_once(token: &str, secret: &[u8], permission: &str) -> Result<Co
 }
 
 /// The shared body of [`authorize`] and [`authorize_once`].
-fn authorize_full(
-    token: &str,
-    secret: &[u8],
-    permission: &str,
-) -> Result<(RegisteredClaims, ConsoleClaims), JwtError> {
+fn authorize_full(token: &str, secret: &[u8], permission: &str) -> Result<(RegisteredClaims, ConsoleClaims), JwtError> {
     let (registered, claims): (RegisteredClaims, ConsoleClaims) = decode(token, secret)?;
 
     // A token with no issue time cannot be placed relative to the boot, and a
@@ -273,12 +269,7 @@ pub fn deauthorize_user(user: &str) {
 }
 
 fn user_deauthorized_after(user: &str, issued: i64) -> bool {
-    revocations()
-        .lock()
-        .expect("revocation store poisoned")
-        .1
-        .get(user)
-        .is_some_and(|at| issued <= *at + LEEWAY)
+    revocations().lock().expect("revocation store poisoned").1.get(user).is_some_and(|at| issued <= *at + LEEWAY)
 }
 
 /// Consumed single use identifiers with the expiry of their token.

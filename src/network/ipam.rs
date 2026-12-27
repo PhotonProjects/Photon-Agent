@@ -125,8 +125,7 @@ impl Ipam {
             .context("unable to serialise the bindings")?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, &body).with_context(|| format!("unable to write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("unable to move {} into place", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).with_context(|| format!("unable to move {} into place", tmp.display()))?;
         Ok(())
     }
 
@@ -266,14 +265,12 @@ impl Ipam {
     /// pool is the only thing addresses are handed out from, and an IPv6
     /// range is far too large to scan.
     pub fn free_address(&self, pool: &AddressPool, ignore: Option<MacAddress>) -> Option<IpAddr> {
-        let taken: HashSet<Ipv4Addr> = self
-            .bindings
-            .iter()
-            .filter(|b| ignore != Some(b.mac))
-            .filter_map(|b| b.ipv4())
-            .collect();
-        let excluded: HashSet<Ipv4Addr> =
-            pool.excluded().into_iter().filter_map(|a| match a {
+        let taken: HashSet<Ipv4Addr> =
+            self.bindings.iter().filter(|b| ignore != Some(b.mac)).filter_map(|b| b.ipv4()).collect();
+        let excluded: HashSet<Ipv4Addr> = pool
+            .excluded()
+            .into_iter()
+            .filter_map(|a| match a {
                 IpAddr::V4(v) => Some(v),
                 IpAddr::V6(_) => None,
             })
@@ -366,6 +363,7 @@ mod tests {
             domain: String::new(),
             lease_time: None,
             vlan: None,
+            mtu: None,
         }
     }
 

@@ -89,10 +89,8 @@ fn edit(path: &Path) -> Result<()> {
     // Validate first, so the editor does not open on a file that is already
     // broken without saying so.
     let before = std::fs::read_to_string(path).with_context(|| format!("unable to read {}", path.display()))?;
-    let status = std::process::Command::new(&editor)
-        .arg(path)
-        .status()
-        .with_context(|| format!("unable to run {editor}"))?;
+    let status =
+        std::process::Command::new(&editor).arg(path).status().with_context(|| format!("unable to run {editor}"))?;
     if !status.success() {
         bail!("{editor} exited with {status}");
     }
@@ -107,7 +105,10 @@ fn edit(path: &Path) -> Result<()> {
             let backup = path.with_extension("yml.broken");
             let _ = std::fs::copy(path, &backup);
             std::fs::write(path, before).with_context(|| format!("unable to restore {}", path.display()))?;
-            bail!("the edited configuration is not valid, it was kept at {} and the file restored: {e:#}", backup.display());
+            bail!(
+                "the edited configuration is not valid, it was kept at {} and the file restored: {e:#}",
+                backup.display()
+            );
         }
     }
 }

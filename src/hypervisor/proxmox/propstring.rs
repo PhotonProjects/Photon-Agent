@@ -119,7 +119,6 @@ impl PropString {
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.pairs.iter().map(|(k, _)| k.as_str())
     }
-
 }
 
 impl fmt::Display for PropString {

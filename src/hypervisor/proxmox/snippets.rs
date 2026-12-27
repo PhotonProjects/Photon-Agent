@@ -34,14 +34,11 @@ struct StorageConfig {
 /// Writes the custom cloud-init documents of a machine and returns the
 /// `cicustom` value referring to them, or `None` when there are none.
 pub async fn write(node: &str, uuid: &str, ci: &CloudInit, client: &Client) -> Result<Option<String>> {
-    let documents: Vec<(&str, &String)> = [
-        ("user", ci.user_data.as_ref()),
-        ("vendor", ci.vendor_data.as_ref()),
-        ("network", ci.network_data.as_ref()),
-    ]
-    .into_iter()
-    .filter_map(|(kind, body)| Some((kind, body?)))
-    .collect();
+    let documents: Vec<(&str, &String)> =
+        [("user", ci.user_data.as_ref()), ("vendor", ci.vendor_data.as_ref()), ("network", ci.network_data.as_ref())]
+            .into_iter()
+            .filter_map(|(kind, body)| Some((kind, body?)))
+            .collect();
     if documents.is_empty() {
         return Ok(None);
     }
@@ -152,8 +149,7 @@ async fn snippet_location(node: &str, client: &Client) -> Result<(String, PathBu
     struct Entry {
         storage: String,
     }
-    let candidates: Vec<Entry> =
-        client.get(&format!("/nodes/{}/storage?content=snippets", segment(node))).await?;
+    let candidates: Vec<Entry> = client.get(&format!("/nodes/{}/storage?content=snippets", segment(node))).await?;
     let Some(first) = candidates.first() else {
         return Err(HypervisorError::Invalid(
             "no storage on this node accepts snippets, which raw cloud-init documents need. Enable the Snippets \
@@ -199,11 +195,14 @@ mod tests {
     #[test]
     fn a_cicustom_says_which_file_holds_which_document() {
         let parsed = entries("user=local:snippets/a.yml, network=other:snippets/b.yml,meta=local:snippets/c.yml");
-        assert_eq!(parsed, [
-            ("user", "local", "snippets/a.yml"),
-            ("network", "other", "snippets/b.yml"),
-            ("meta", "local", "snippets/c.yml")
-        ]);
+        assert_eq!(
+            parsed,
+            [
+                ("user", "local", "snippets/a.yml"),
+                ("network", "other", "snippets/b.yml"),
+                ("meta", "local", "snippets/c.yml")
+            ]
+        );
         // Nothing usable is read out of nonsense rather than guessed at.
         assert!(entries("rubbish").is_empty());
         assert!(entries("").is_empty());

@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use super::client::{Params, p};
-use super::model::{RawConfig, indexed_keys, raw_bool, raw_str, raw_u32, raw_u64};
+use super::model::{RawConfig, indexed_keys, raw_bool, raw_str, raw_u32, raw_u64, text};
 use super::propstring::{PropString, format_size, parse_size};
 use crate::hypervisor::types::*;
 
@@ -70,7 +70,7 @@ pub fn to_spec(cfg: &RawConfig) -> MachineSpec {
         guest_agent: agent_from(cfg),
         start_on_boot: raw_bool(cfg, "onboot").unwrap_or(false),
         protection: raw_bool(cfg, "protection").unwrap_or(false),
-        description: raw_str(cfg, "description").filter(|d| !d.is_empty()),
+        description: text(raw_str(cfg, "description")),
         tags: tags_from(cfg),
         boot: boot_from(cfg),
         os: OsSpec { os_type: raw_str(cfg, "ostype"), iso: None, template: None },
@@ -85,12 +85,12 @@ pub fn to_spec(cfg: &RawConfig) -> MachineSpec {
             // A removable drive is either the installation image or the
             // generated cloud-init seed, never storage the Panel owns.
             if props.get("media").is_some_and(|m| m == "cdrom") {
-                if !volume.ends_with("cloudinit") && volume != "none" && !volume.is_empty() {
+                if !is_cloudinit(&volume) && volume != "none" && !volume.is_empty() {
                     spec.os.iso = Some(volume);
                 }
                 continue;
             }
-            if volume.ends_with("cloudinit") {
+            if is_cloudinit(&volume) {
                 continue;
             }
             spec.disks.push(disk_from(bus, index, &props));
@@ -119,7 +119,11 @@ fn cpu_from(cfg: &RawConfig) -> CpuSpec {
     CpuSpec {
         cores: raw_u32(cfg, "cores").unwrap_or(1),
         sockets: raw_u32(cfg, "sockets").unwrap_or(1),
-        model: props.bare.clone().or_else(|| props.get("cputype").map(str::to_string)).unwrap_or_else(|| "kvm64".into()),
+        model: props
+            .bare
+            .clone()
+            .or_else(|| props.get("cputype").map(str::to_string))
+            .unwrap_or_else(|| "kvm64".into()),
         // Proxmox separates processor flags with semicolons, not commas,
         // precisely because the whole value is already comma separated.
         flags: props
@@ -298,11 +302,7 @@ fn ip_config_from(index: u8, props: &PropString) -> IpConfig {
             Err(_) => AddressMode::None,
         },
     };
-    IpConfig {
-        index,
-        v4: mode(props.get("ip"), props.get("gw")),
-        v6: mode(props.get("ip6"), props.get("gw6")),
-    }
+    IpConfig { index, v4: mode(props.get("ip"), props.get("gw")), v6: mode(props.get("ip6"), props.get("gw6")) }
 }
 
 // --- writing ---------------------------------------------------------------
@@ -356,10 +356,13 @@ pub fn spec_params(spec: &MachineSpec, vmid: u32, cloudinit_storage: Option<&str
         out.push(p("ostype", os));
     }
 
-    out.push(p("bios", match spec.boot.firmware {
-        Firmware::Uefi => "ovmf",
-        Firmware::Bios => "seabios",
-    }));
+    out.push(p(
+        "bios",
+        match spec.boot.firmware {
+            Firmware::Uefi => "ovmf",
+            Firmware::Bios => "seabios",
+        },
+    ));
     if let Some(m) = &spec.boot.machine {
         out.push(p("machine", m));
     }
@@ -586,8 +589,7 @@ pub fn removed_keys(current: &RawConfig, next: &Params) -> Vec<String> {
             let is_removable = raw_str(current, &key)
                 .map(|v| {
                     let props = PropString::parse(&v);
-                    props.get("media").is_some_and(|m| m == "cdrom")
-                        || props.bare.as_deref().is_some_and(|b| b.ends_with("cloudinit"))
+                    props.get("media").is_some_and(|m| m == "cdrom") || props.bare.as_deref().is_some_and(is_cloudinit)
                 })
                 .unwrap_or(false);
             if !is_removable && !has(&key) {
@@ -685,7 +687,7 @@ mod tests {
     }
 
     #[test]
-        fn the_cloudinit_drive_is_not_a_disk_either() {
+    fn the_cloudinit_drive_is_not_a_disk_either() {
         let s =
             to_spec(&cfg(r#"{"ide2":"local-lvm:vm-101-cloudinit,media=cdrom","scsi0":"local:vm-101-disk-0,size=8G"}"#));
         assert_eq!(s.disks.len(), 1);
@@ -773,7 +775,7 @@ mod tests {
             ..Default::default()
         };
         let params = spec_params(&spec, 101, None);
-        assert_eq!(param(&params, "scsi0"), Some("local-lvm:32,discard=1,ssd=1,iothread=1"));
+        assert_eq!(param(&params, "scsi0"), Some("local-lvm:32,discard=on,ssd=1,iothread=1"));
         assert_eq!(param(&params, "scsihw"), Some("virtio-scsi-single"));
     }
 
@@ -909,7 +911,7 @@ mod tests {
         // The existing volumes are attached again rather than reallocated.
         assert_eq!(
             param(&params, "scsi0"),
-            Some("local-lvm:vm-101-disk-0,size=32G,discard=1,ssd=1,iothread=1,mbps_rd=100")
+            Some("local-lvm:vm-101-disk-0,size=32G,discard=on,ssd=1,iothread=1,mbps_rd=100")
         );
         assert!(removed_keys(&current, &params).is_empty(), "an unchanged machine must lose nothing");
     }

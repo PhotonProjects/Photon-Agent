@@ -131,8 +131,7 @@ impl Manager {
     pub async fn refresh(&self) -> Result<Vec<Machine>> {
         let machines = self.hypervisor.list().await?;
 
-        let index: HashMap<String, MachineId> =
-            machines.iter().map(|m| (m.id.uuid.clone(), m.id.clone())).collect();
+        let index: HashMap<String, MachineId> = machines.iter().map(|m| (m.id.uuid.clone(), m.id.clone())).collect();
         let changes = self.record_states(&machines);
         if let Ok(mut held) = self.index.write() {
             *held = index;
@@ -435,13 +434,7 @@ impl Manager {
         self.hypervisor.snapshots(&id).await
     }
 
-    pub async fn snapshot_create(
-        &self,
-        uuid: &str,
-        name: &str,
-        opts: &SnapshotOptions,
-        actor: &Actor,
-    ) -> Result<()> {
+    pub async fn snapshot_create(&self, uuid: &str, name: &str, opts: &SnapshotOptions, actor: &Actor) -> Result<()> {
         let _guard = self.guard(uuid).await;
         let id = self.resolve(uuid).await?;
         let task = self.hypervisor.snapshot_create(&id, name, opts).await?;
@@ -731,13 +724,8 @@ fn static_address(machine: &Machine, index: u8) -> Option<IpAddr> {
         .as_ref()
         .and_then(|ci| ci.ip_configs.iter().find(|c| c.index == index))
         .and_then(|c| c.static_v4());
-    let from_interface = machine
-        .spec
-        .networks
-        .iter()
-        .find(|n| n.index == index)
-        .and_then(|n| n.ip.as_ref())
-        .and_then(|c| c.static_v4());
+    let from_interface =
+        machine.spec.networks.iter().find(|n| n.index == index).and_then(|n| n.ip.as_ref()).and_then(|c| c.static_v4());
     from_cloud_init.or(from_interface).map(IpAddr::V4)
 }
 

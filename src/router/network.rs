@@ -23,10 +23,7 @@ pub struct BindingQuery {
     pub machine: Option<String>,
 }
 
-pub async fn get_bindings(
-    State(manager): State<Arc<Manager>>,
-    Query(query): Query<BindingQuery>,
-) -> Json<Value> {
+pub async fn get_bindings(State(manager): State<Arc<Manager>>, Query(query): Query<BindingQuery>) -> Json<Value> {
     let network = manager.network();
     let bindings = match &query.machine {
         Some(machine) => network.bindings_for(machine),
@@ -79,12 +76,8 @@ pub async fn post_binding(
 }
 
 /// Gives an address back to its pool.
-pub async fn delete_binding(
-    State(manager): State<Arc<Manager>>,
-    Path(mac): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let parsed: MacAddress =
-        mac.parse().map_err(|_| ApiError::bad_request(format!("{mac} is not a MAC address.")))?;
+pub async fn delete_binding(State(manager): State<Arc<Manager>>, Path(mac): Path<String>) -> ApiResult<Json<Value>> {
+    let parsed: MacAddress = mac.parse().map_err(|_| ApiError::bad_request(format!("{mac} is not a MAC address.")))?;
     let released = manager.network().release(parsed).map_err(ApiError::internal)?;
     match released {
         Some(binding) => Ok(Json(json!({ "released": true, "address": binding.address }))),

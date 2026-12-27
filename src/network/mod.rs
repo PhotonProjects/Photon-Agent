@@ -237,6 +237,7 @@ mod tests {
             domain: String::new(),
             lease_time: None,
             vlan: None,
+            mtu: None,
         }
     }
 
@@ -284,9 +285,7 @@ mod tests {
                 pool("second", "198.51.100.0/24", "198.51.100.10", "198.51.100.20"),
             ],
         );
-        let b = net
-            .allocate_on_bridge("vmbr0", mac(1), Some("m1"), Some("198.51.100.15".parse().unwrap()))
-            .unwrap();
+        let b = net.allocate_on_bridge("vmbr0", mac(1), Some("m1"), Some("198.51.100.15".parse().unwrap())).unwrap();
         assert_eq!(b.pool, "second");
         assert_eq!(b.address.to_string(), "198.51.100.15");
     }

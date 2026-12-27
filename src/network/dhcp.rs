@@ -454,7 +454,9 @@ impl Server {
                 let handler = Handler::new(&self.network, &bridge, address);
                 let mut ipam = self.bindings();
                 let outcome = handler.respond(&mut ipam, &message, now());
-                if outcome.changed && let Err(e) = ipam.save() {
+                if outcome.changed
+                    && let Err(e) = ipam.save()
+                {
                     tracing::error!(error = %e, "unable to write the lease file");
                 }
                 outcome
@@ -503,13 +505,9 @@ mod sys {
     pub fn bind(interface: &str, port: u16) -> Result<UdpSocket> {
         use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with, sockopt};
 
-        let socket = socket_with(
-            AddressFamily::INET,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )
-        .context("unable to create the DHCP socket")?;
+        let socket =
+            socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)
+                .context("unable to create the DHCP socket")?;
         sockopt::set_socket_reuseaddr(&socket, true)?;
         // Every bridge binds the same port; the kernel tells them apart by
         // the interface each one is pinned to.
@@ -623,6 +621,7 @@ mod tests {
             domain: "photon.test".into(),
             lease_time: Some(600),
             vlan: None,
+            mtu: None,
         }
     }
 

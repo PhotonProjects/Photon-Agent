@@ -70,3 +70,4 @@ jobs:
             --verify-tag \
             --title "Photon Agent $GITHUB_REF_NAME" \
             --generate-notes
+

@@ -80,8 +80,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn require_token(request: Request, next: Next) -> Response {
     let header = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     let Some(token) = header.strip_prefix("Bearer ").or_else(|| header.strip_prefix("bearer ")) else {
-        let mut response =
-            ApiError::unauthorized("Missing or malformed Authorization header.").into_response();
+        let mut response = ApiError::unauthorized("Missing or malformed Authorization header.").into_response();
         response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return response;
     };
@@ -250,7 +249,9 @@ pub async fn serve(state: AppState, shutdown: impl std::future::Future<Output = 
     if cfg.api.ssl.enabled {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cfg.api.ssl.cert, &cfg.api.ssl.key)
             .await
-            .with_context(|| format!("unable to load the TLS certificate {} / {}", cfg.api.ssl.cert, cfg.api.ssl.key))?;
+            .with_context(|| {
+                format!("unable to load the TLS certificate {} / {}", cfg.api.ssl.cert, cfg.api.ssl.key)
+            })?;
         spawn_certificate_reload(tls.clone(), cfg.api.ssl.cert.clone(), cfg.api.ssl.key.clone());
         tracing::info!(%address, "https server listening");
         axum_server::bind_rustls(address, tls).handle(handle).serve(app).await.context("https server error")?;
@@ -317,12 +318,8 @@ fn resolve_client_ip(headers: &axum::http::HeaderMap, peer: IpAddr, proxies: &[S
     if !is_trusted(&peer, proxies) {
         return peer;
     }
-    let forwarded: Vec<&str> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .collect();
+    let forwarded: Vec<&str> =
+        headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).collect();
     if !forwarded.is_empty() {
         let mut client = peer;
         for entry in forwarded.iter().rev() {

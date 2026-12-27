@@ -44,7 +44,11 @@ pub async fn boot(manager: Arc<Manager>) {
             if let Err(e) = client.report_node(&report).await {
                 tracing::warn!(error = %e, "unable to describe this node to the panel");
             } else {
-                tracing::info!(storages = report.storages.len(), bridges = report.bridges.len(), "described this node to the panel");
+                tracing::info!(
+                    storages = report.storages.len(),
+                    bridges = report.bridges.len(),
+                    "described this node to the panel"
+                );
             }
         }
         Err(e) => tracing::warn!(error = %e, "unable to collect what this node offers"),

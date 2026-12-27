@@ -68,50 +68,64 @@ pub struct Capabilities {
 }
 
 /// What to build a new machine from.
-#[derive(Debug, Clone)]
+///
+/// Tagged by `type` on the wire, so a request names its shape — `{"type":
+/// "clone", "from": …}` — rather than leaving the Panel and the agent to
+/// guess which variant a bag of fields meant.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum CreateSource {
     /// A machine built from the specification alone, with empty disks.
+    #[default]
     Blank,
     /// A copy of an existing machine or template.
     Clone {
         from: MachineId,
         /// A full clone copies the disks and stands on its own; a linked
         /// clone shares the parent's disks and cannot outlive it.
+        #[serde(default)]
         full: bool,
         /// Storage the copied disks land on. `None` keeps the source's.
+        #[serde(default)]
         storage: Option<String>,
         /// Clone this snapshot rather than the current state.
+        #[serde(default)]
         snapshot: Option<String>,
     },
     /// A machine restored from a backup archive.
     Restore {
         backup: String,
+        #[serde(default)]
         storage: Option<String>,
     },
     /// A container unpacked from a template image.
-    Image {
-        volume: String,
-    },
+    Image { volume: String },
 }
 
 /// Everything needed to create one machine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRequest {
     /// Identifier the Panel knows the machine by. Written to the machine's
     /// metadata so the two can be matched again after a local index is lost.
     pub uuid: String,
     pub kind: MachineKind,
     /// Node to create it on. `None` means the node this agent runs on.
+    #[serde(default)]
     pub node: Option<String>,
     /// Numeric identifier to use. `None` asks the hypervisor for a free one.
+    #[serde(default)]
     pub id: Option<u32>,
+    #[serde(default)]
     pub source: CreateSource,
+    #[serde(default)]
     pub spec: MachineSpec,
     /// Starts the machine once it is ready.
+    #[serde(default)]
     pub start: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DeleteOptions {
     /// Also removes the machine from backup jobs, replication and HA.
     pub purge: bool,
@@ -338,10 +352,11 @@ impl Backend {
         loop {
             let status = self.task_status(task).await?;
             if !status.running {
+                if let Some(warning) = status.warning() {
+                    tracing::warn!(task = %task.id, kind = %status.kind, %warning, "a hypervisor task warned");
+                }
                 return match status.failure() {
-                    Some(reason) => {
-                        Err(HypervisorError::Task { id: task.id.clone(), message: reason.to_string() })
-                    }
+                    Some(reason) => Err(HypervisorError::task(&task.id, reason)),
                     None => Ok(status),
                 };
             }

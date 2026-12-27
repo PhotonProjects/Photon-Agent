@@ -52,8 +52,12 @@ pub struct WsQuery {
 #[serde(tag = "event", rename_all = "lowercase")]
 enum Incoming {
     /// Replaces the token this socket is authorised by.
-    Auth { token: String },
-    Power { action: crate::hypervisor::PowerAction },
+    Auth {
+        token: String,
+    },
+    Power {
+        action: crate::hypervisor::PowerAction,
+    },
 }
 
 pub async fn handler(
@@ -81,9 +85,7 @@ pub async fn handler(
     }
 
     let ip = client_ip(&headers, peer);
-    upgrade.on_upgrade(move |socket| {
-        serve(socket, state.manager, state.stats, machine, query.token, claims.user, ip)
-    })
+    upgrade.on_upgrade(move |socket| serve(socket, state.manager, state.stats, machine, query.token, claims.user, ip))
 }
 
 async fn serve(

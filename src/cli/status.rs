@@ -70,7 +70,12 @@ pub fn diagnostics(cli: &Cli) -> Result<()> {
     println!("  configuration: {} (valid)", cli.config.display());
     println!("  node uuid:     {}", blank_or(&cfg.uuid));
     println!("  panel:         {}", blank_or(&cfg.remote));
-    println!("  api:           {}:{} ({})", cfg.api.host, cfg.api.port, if cfg.api.ssl.enabled { "https" } else { "http" });
+    println!(
+        "  api:           {}:{} ({})",
+        cfg.api.host,
+        cfg.api.port,
+        if cfg.api.ssl.enabled { "https" } else { "http" }
+    );
     println!("  endpoint:      {}", cfg.hypervisor.proxmox.endpoint);
     println!(
         "  credentials:   {}",

@@ -120,11 +120,8 @@ async fn boot(cli: &Cli) -> Result<()> {
         let Some(hostname) = cli.tls_hostname.clone() else {
             bail!("--auto-tls requires --tls-hostname");
         };
-        let options = crate::acme::Options {
-            hostname,
-            email: cli.acme_email.clone(),
-            directory_url: cli.acme_directory.clone(),
-        };
+        let options =
+            crate::acme::Options { hostname, email: cli.acme_email.clone(), directory_url: cli.acme_directory.clone() };
         let paths = crate::acme::ensure_certificate(&options).await.context("unable to obtain a TLS certificate")?;
         config::update(|c| {
             c.api.ssl.enabled = true;

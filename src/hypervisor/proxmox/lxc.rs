@@ -48,11 +48,7 @@ pub fn to_spec(cfg: &RawConfig) -> MachineSpec {
         tags: raw_str(cfg, "tags")
             .map(|t| t.split([';', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect())
             .unwrap_or_default(),
-        os: OsSpec {
-            os_type: raw_str(cfg, "ostype"),
-            iso: None,
-            template: raw_str(cfg, "ostemplate"),
-        },
+        os: OsSpec { os_type: raw_str(cfg, "ostype"), iso: None, template: raw_str(cfg, "ostemplate") },
         // Containers share the host kernel, so there is nothing for a guest
         // agent to do.
         guest_agent: false,
@@ -111,11 +107,8 @@ fn nic_from(index: u8, props: &PropString) -> NicSpec {
             Err(_) => AddressMode::None,
         },
     };
-    let ip = IpConfig {
-        index,
-        v4: mode(props.get("ip"), props.get("gw")),
-        v6: mode(props.get("ip6"), props.get("gw6")),
-    };
+    let ip =
+        IpConfig { index, v4: mode(props.get("ip"), props.get("gw")), v6: mode(props.get("ip6"), props.get("gw6")) };
     NicSpec {
         index,
         model: "veth".into(),
@@ -382,7 +375,8 @@ mod tests {
 
     #[test]
     fn no_swap_is_written_rather_than_left_to_a_default() {
-        let spec = MachineSpec { memory: MemorySpec { size: 1024, swap: None, ..Default::default() }, ..Default::default() };
+        let spec =
+            MachineSpec { memory: MemorySpec { size: 1024, swap: None, ..Default::default() }, ..Default::default() };
         assert_eq!(param(&spec_params(&spec, false), "swap"), Some("0"));
     }
 

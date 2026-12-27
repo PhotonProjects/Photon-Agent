@@ -359,12 +359,15 @@ mod tests {
 
     #[test]
     fn reads_the_options_a_request_carries() {
-        let packet = request(MessageKind::Request, &[
-            (option::REQUESTED_IP, vec![192, 0, 2, 10]),
-            (option::SERVER_ID, vec![192, 0, 2, 1]),
-            (option::HOSTNAME, b"web-01".to_vec()),
-            (option::PARAMETER_LIST, vec![option::SUBNET_MASK, option::ROUTER, option::DNS]),
-        ]);
+        let packet = request(
+            MessageKind::Request,
+            &[
+                (option::REQUESTED_IP, vec![192, 0, 2, 10]),
+                (option::SERVER_ID, vec![192, 0, 2, 1]),
+                (option::HOSTNAME, b"web-01".to_vec()),
+                (option::PARAMETER_LIST, vec![option::SUBNET_MASK, option::ROUTER, option::DNS]),
+            ],
+        );
         let m = Message::parse(&packet).unwrap();
         assert_eq!(m.requested_address, Some(Ipv4Addr::new(192, 0, 2, 10)));
         assert_eq!(m.server_id, Some(Ipv4Addr::new(192, 0, 2, 1)));
@@ -439,10 +442,10 @@ mod tests {
 
     #[test]
     fn an_option_repeated_keeps_its_first_value() {
-        let packet = request(MessageKind::Discover, &[
-            (option::HOSTNAME, b"first".to_vec()),
-            (option::HOSTNAME, b"second".to_vec()),
-        ]);
+        let packet = request(
+            MessageKind::Discover,
+            &[(option::HOSTNAME, b"first".to_vec()), (option::HOSTNAME, b"second".to_vec())],
+        );
         assert_eq!(Message::parse(&packet).unwrap().hostname.as_deref(), Some("first"));
     }
 

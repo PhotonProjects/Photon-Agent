@@ -21,7 +21,6 @@ pub use hypervisor::*;
 pub use network::*;
 
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -452,7 +451,8 @@ mod tests {
 
     #[test]
     fn reserved_ids_are_refused() {
-        let c = Config { machines: MachineDefaults { id_range: [50, 200], ..Default::default() }, ..Default::default() };
+        let c =
+            Config { machines: MachineDefaults { id_range: [50, 200], ..Default::default() }, ..Default::default() };
         assert!(c.validate().is_err());
     }
 
