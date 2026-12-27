@@ -10,7 +10,17 @@
 //! 1. Write a module next to [`proxmox`] holding a driver type.
 //! 2. Implement [`Hypervisor`] for it. The compiler then lists exactly what is
 //!    missing, so nothing can be forgotten quietly.
-//! 3. Add a variant to [`Backend`] and to [`crate::config::Driver`].
+//! 3. Add a variant to [`Backend`] and to [`crate::config::Driver`], a cargo
+//!    feature named after it, and an entry in [`DRIVERS`].
+//!
+//! # One driver per build
+//!
+//! Each driver sits behind a cargo feature, and a release is built once per
+//! hypervisor. A node runs one of them, so carrying the other three costs it
+//! download size, disk, build time and attack surface in exchange for nothing.
+//! [`Backend::from_config`] answers a configuration naming a driver this build
+//! left out with a sentence that says which build to install, rather than
+//! failing somewhere deeper with no explanation.
 //!
 //! [`Backend`] dispatches statically: there is no trait object and no boxed
 //! future on the path to the hypervisor, which matters on a node that polls
@@ -24,8 +34,22 @@
 //! convenience method at a time.
 
 pub mod error;
+#[cfg(feature = "proxmox")]
 pub mod proxmox;
 pub mod types;
+
+#[cfg(not(any(feature = "proxmox")))]
+compile_error!("photon-agent needs at least one hypervisor driver: build with --features proxmox (or all-drivers)");
+
+/// The drivers this build carries, in the order they are offered.
+///
+/// Reported to the Panel and printed by `photon-agent --version`, so an
+/// operator looking at a node can tell which build is installed without
+/// reading its configuration.
+pub const DRIVERS: &[&str] = &[
+    #[cfg(feature = "proxmox")]
+    "proxmox",
+];
 
 pub use error::{HypervisorError, Result};
 pub use types::*;
@@ -349,14 +373,35 @@ pub trait Hypervisor: Send + Sync + 'static {
 /// One variant per driver. Every method forwards to it, so this is the only
 /// place in the agent that knows more than one hypervisor could exist.
 pub enum Backend {
+    #[cfg(feature = "proxmox")]
     Proxmox(proxmox::Driver),
+}
+
+/// The refusal a configuration earns when it names a driver this build does
+/// not carry.
+///
+/// Worth a sentence of its own: the operator has the right agent and the
+/// wrong build of it, and nothing else in the error would say so.
+///
+/// Unused in a build that carries every driver, which is the one case where
+/// no configuration can name a driver that is missing.
+#[allow(dead_code)]
+fn not_in_this_build(driver: config::Driver) -> anyhow::Error {
+    anyhow::anyhow!(
+        "this build of the agent does not include the {driver} driver; it carries {}. Install the {driver} \
+         release of photon-agent, or rebuild with --features {driver}.",
+        DRIVERS.join(", ")
+    )
 }
 
 impl Backend {
     /// Builds the driver named by the configuration.
     pub fn from_config(cfg: &config::Config) -> anyhow::Result<Self> {
         match cfg.hypervisor.driver {
+            #[cfg(feature = "proxmox")]
             config::Driver::Proxmox => Ok(Backend::Proxmox(proxmox::Driver::new(cfg)?)),
+            #[cfg(not(feature = "proxmox"))]
+            config::Driver::Proxmox => Err(not_in_this_build(config::Driver::Proxmox)),
         }
     }
 
@@ -401,6 +446,7 @@ macro_rules! dispatch {
                 $(#[$m])*
                 pub async fn $name(&self, $($arg: $ty),*) -> Result<$ret> {
                     match self {
+                        #[cfg(feature = "proxmox")]
                         Backend::Proxmox(d) => d.$name($($arg),*).await,
                     }
                 }
@@ -412,18 +458,21 @@ macro_rules! dispatch {
 impl Backend {
     pub fn driver_name(&self) -> &'static str {
         match self {
+            #[cfg(feature = "proxmox")]
             Backend::Proxmox(d) => d.driver_name(),
         }
     }
 
     pub fn capabilities(&self) -> Capabilities {
         match self {
+            #[cfg(feature = "proxmox")]
             Backend::Proxmox(d) => d.capabilities(),
         }
     }
 
     pub fn local_node(&self) -> &str {
         match self {
+            #[cfg(feature = "proxmox")]
             Backend::Proxmox(d) => d.local_node(),
         }
     }

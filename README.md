@@ -71,14 +71,17 @@ a variant in the `driver` setting, not a rewrite.
 ### Install a release
 
 Each [release](https://github.com/PhotonProjects/Photon-Agent/releases)
-provides a single binary per architecture:
+provides one binary per architecture **and per hypervisor**. A node runs one
+hypervisor, so its agent carries that driver and none of the others — see
+[One driver per build](#one-driver-per-build).
 
 ```bash
 ARCH=$([ "$(uname -m)" = "x86_64" ] && echo amd64 || echo arm64)
+DRIVER=proxmox   # the hypervisor this node runs
 sudo curl -fL -o /usr/local/bin/photon-agent \
-  "https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/photon-agent_linux_${ARCH}"
+  "https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/photon-agent_linux_${ARCH}_${DRIVER}"
 sudo chmod 0755 /usr/local/bin/photon-agent
-photon-agent version
+photon-agent version      # prints the drivers this build carries
 ```
 
 To verify the download, compare it with the release's `SHA256SUMS`:
@@ -86,12 +89,28 @@ To verify the download, compare it with the release's `SHA256SUMS`:
 ```bash
 cd /usr/local/bin
 curl -fsSL https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/SHA256SUMS \
-  | grep "photon-agent_linux_${ARCH}$" | sed "s/photon-agent_linux_${ARCH}/photon-agent/" | sha256sum --check
+  | grep "photon-agent_linux_${ARCH}_${DRIVER}$" \
+  | sed "s/photon-agent_linux_${ARCH}_${DRIVER}/photon-agent/" | sha256sum --check
 ```
 
-Releases also contain `photon-agent_<version>_linux_<arch>.tar.gz` archives
-with the binary, the license, this README and the systemd unit. To update,
-download the new binary the same way and restart the service.
+Releases also contain `photon-agent_<version>_linux_<arch>_<driver>.tar.gz`
+archives with the binary, the license, this README and the systemd unit. To
+update, download the new binary the same way and restart the service.
+
+### One driver per build
+
+`hypervisor.driver` names the hypervisor to drive, and each driver sits behind
+a cargo feature of the same name:
+
+```bash
+cargo build --release --no-default-features --features proxmox
+cargo build --release --features all-drivers     # every driver, for development
+```
+
+A build refuses at startup, by name, a configuration that asks for a driver it
+does not carry, and `photon-agent version` lists the ones it does. Carrying
+only the driver the node uses keeps the binary, the download and the code that
+can be reached as small as the node's actual job.
 
 ### Build from source
 

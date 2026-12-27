@@ -154,5 +154,8 @@ pub fn main() -> ExitCode {
 fn print_version() {
     println!("{} v{}", crate::APP_NAME, crate::VERSION);
     println!("  target:  {}", std::env::consts::OS);
+    // Which hypervisors this build can drive. A node told to use one that is
+    // not listed here needs a different build, not a different configuration.
+    println!("  drivers: {}", crate::hypervisor::DRIVERS.join(", "));
     println!("  license: AGPL-3.0-or-later");
 }

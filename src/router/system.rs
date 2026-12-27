@@ -23,6 +23,9 @@ pub async fn get_system(State(manager): State<Arc<Manager>>) -> ApiResult<Json<V
         "version": crate::VERSION,
         "uptime": utils::uptime().as_secs(),
         "driver": hypervisor.driver_name(),
+        // Which drivers this build carries, so the Panel can tell a node that
+        // cannot be switched to another hypervisor from one that can.
+        "drivers": crate::hypervisor::DRIVERS,
         "hypervisor": info,
         "capabilities": hypervisor.capabilities(),
         "machines": {

@@ -17,6 +17,9 @@ env:
   # covers every Proxmox VE release still supported.
   GLIBC: "2.28"
   ZIG_VERSION: "0.17.1"
+  # One build per hypervisor: a node installs the driver it runs and carries
+  # none of the others. Kept in step with the cargo features in Cargo.toml.
+  PHOTON_DRIVERS: "proxmox"
 
 jobs:
   release:
@@ -49,15 +52,26 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --features all-drivers -- -D warnings
 
+      # Every driver's translation layer at once, then each build on its own:
+      # a driver that only compiles when another one is also present would
+      # otherwise be found by whoever installed that release.
       - name: Test
-        run: cargo test --locked
+        run: |
+          cargo test --locked --features all-drivers
+          for driver in $PHOTON_DRIVERS; do
+            cargo test --locked --no-default-features --features "$driver"
+          done
 
       - name: Build
         run: |
-          cargo zigbuild --release --locked --target "x86_64-unknown-linux-gnu.$GLIBC"
-          cargo zigbuild --release --locked --target "aarch64-unknown-linux-gnu.$GLIBC"
+          for driver in $PHOTON_DRIVERS; do
+            for arch in x86_64 aarch64; do
+              CARGO_TARGET_DIR="target/$driver" cargo zigbuild --release --locked \
+                --no-default-features --features "$driver" --target "$arch-unknown-linux-gnu.$GLIBC"
+            done
+          done
 
       - name: Package
         run: contrib/package-release.sh "$GITHUB_REF_NAME" dist

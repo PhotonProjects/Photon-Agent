@@ -27,21 +27,30 @@ use serde::{Deserialize, Serialize};
 
 /// Which hypervisor the agent drives.
 ///
-/// Only Proxmox VE ships today. Adding another is a new module behind the
-/// `Hypervisor` trait plus a variant here; nothing else in the agent knows
-/// which one is in use.
+/// Every driver the agent knows of is named here whether or not this build
+/// carries it, so that a configuration file is read the same way everywhere.
+/// A node told to use a driver that was compiled out is refused at startup
+/// with a sentence that says which build to install — far better than
+/// `unknown variant "incus"` from a deserialiser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Driver {
+    /// Proxmox VE, through its `/api2/json` API.
     #[default]
     Proxmox,
 }
 
+impl Driver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Driver::Proxmox => "proxmox",
+        }
+    }
+}
+
 impl std::fmt::Display for Driver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Driver::Proxmox => f.write_str("proxmox"),
-        }
+        f.write_str(self.as_str())
     }
 }
 

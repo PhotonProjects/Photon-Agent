@@ -14,7 +14,15 @@ name = "photon-agent"
 path = "src/main.rs"
 
 [features]
-default = []
+# One driver per build. A node runs one hypervisor, so it has no use for the
+# code that drives the other three: leaving them out keeps the binary, the
+# download, the attack surface and the build honest about what the node
+# actually does. `all-drivers` exists for development and for the test suite,
+# which has to exercise every translation layer at once.
+default = ["proxmox"]
+proxmox = []
+all-drivers = ["proxmox"]
+
 # Use mimalloc as global allocator. Slightly faster allocations under heavy
 # load, but ~10 MiB more resident memory at idle than the tuned glibc malloc.
 mimalloc = ["dep:mimalloc"]
