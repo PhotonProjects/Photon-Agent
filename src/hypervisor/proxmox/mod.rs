@@ -122,21 +122,24 @@ impl Driver {
 
     /// Reads the Panel identifier back out of a machine's tags.
     ///
-    /// An administrator is free to write `photon-staging` on a machine, and
-    /// Proxmox sorts tags alphabetically, so the first tag carrying the
-    /// prefix is not necessarily the identifier. The one that looks like a
-    /// UUID wins; anything else is only used when there is no better
-    /// candidate, for a Panel that names machines some other way.
+    /// Only a tag shaped `prefix-<uuid>` counts. An administrator is free to
+    /// write `photon-staging` on their own machine, and Proxmox sorts tags
+    /// alphabetically, so the first tag carrying the prefix is not
+    /// necessarily an identifier — and on a guest the Panel does not own, it
+    /// is never one.
+    ///
+    /// Taking a word for an identifier was the ruinous reading: a machine
+    /// tagged `photon-prod` by its owner would be listed as the Panel's under
+    /// the name `prod`, and would never be offered for import, because the
+    /// agent believed somebody already owned it. The rule here is exactly the
+    /// one [`Driver::without_identifiers`] erases by, so what the agent
+    /// writes and what it reads back can never disagree.
     fn uuid_from_tags(&self, tags: &str) -> Option<String> {
         let prefix = format!("{}-", self.tag_prefix);
-        let mut fallback = None;
-        for tag in tags.split([';', ',']).filter_map(|t| t.trim().strip_prefix(&prefix)) {
-            if looks_like_uuid(tag) {
-                return Some(tag.to_string());
-            }
-            fallback.get_or_insert_with(|| tag.to_string());
-        }
-        fallback
+        tags.split([';', ','])
+            .filter_map(|t| t.trim().strip_prefix(&prefix))
+            .find(|t| looks_like_uuid(t))
+            .map(str::to_string)
     }
 
     /// Reads a machine's configuration.
@@ -1464,9 +1467,10 @@ mod tests {
         let tags = format!("photon-staging;{};web", d.uuid_tag(uuid));
         assert_eq!(d.uuid_from_tags(&tags).as_deref(), Some(uuid));
 
-        // With nothing better, the prefixed tag is still the best guess: a
-        // Panel is free to name its machines some other way.
-        assert_eq!(d.uuid_from_tags("photon-staging;web").as_deref(), Some("staging"));
+        // And on its own it is not an identifier at all. Reading it as one
+        // would hand the Panel a machine called `staging` that it never
+        // created, and hide that machine from the import it belongs in.
+        assert_eq!(d.uuid_from_tags("photon-staging;web"), None);
     }
 
     /// A `/cluster/resources` entry, as the hypervisor writes it.
@@ -1497,11 +1501,16 @@ mod tests {
     fn importing_a_guest_adds_one_tag_and_releasing_it_takes_only_that_one_back() {
         let d = driver();
         let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
-        // What an administrator wrote on their own machine survives both ways.
-        let before = "mail;production";
+        // What an administrator wrote on their own machine survives both ways,
+        // including a tag of theirs that happens to carry the same prefix.
+        let before = "mail;photon-production";
         let adopted = d.tags_param(uuid, &d.without_identifiers(before, uuid));
-        assert_eq!(adopted, format!("mail;production;photon-{uuid}"));
-        assert_eq!(d.without_identifiers(&adopted, uuid).join(";"), before, "releasing leaves the machine as it was");
+        assert_eq!(adopted, format!("mail;photon-production;photon-{uuid}"));
+        assert_eq!(d.uuid_from_tags(&adopted).as_deref(), Some(uuid), "the machine answers to the panel");
+
+        let released = d.without_identifiers(&adopted, uuid);
+        assert_eq!(released.join(";"), before, "releasing leaves the machine as it was");
+        assert_eq!(d.uuid_from_tags(&released.join(";")), None, "and answers to nobody, so it can be linked again");
     }
 
     #[test]
