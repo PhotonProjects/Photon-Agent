@@ -36,6 +36,7 @@ a variant in the `driver` setting, not a rewrite.
 | Area | Details |
 |---|---|
 | Machines | Virtual machines (QEMU/KVM) and containers (LXC) behind one model. Creation from blank, from an ISO, from a container template, by cloning a template or by restoring a backup. Reconfiguration, deletion, suspension, protection. A machine is tied to its Panel identifier by a tag, so the node can be rediscovered after the local index is lost. |
+| Existing guests | A node is never empty. Guests that belong to no Panel are listed as they are — processor, memory, disks, interfaces, cloud-init, snapshots, archives — and can be linked to the Panel one at a time. Linking writes a single tag: the machine is not restarted, renamed, moved or reconfigured, and releasing it later erases that tag and nothing else. |
 | Processor | Core and socket layout, CPU model (`host` or a named model such as `x86-64-v2-AES` that keeps live migration possible), individual flags (`+aes`, `-pcid`), hard limit in fractional cores, relative weight, affinity to host cores, NUMA. |
 | Memory | Size, ballooning floor, shares, and the huge pages a latency-sensitive guest wants. |
 | Disks | IDE, SATA, SCSI, VirtIO and container mount points. Storage, size, format, cache mode, discard/TRIM, SSD emulation, I/O thread, read-only, per-disk read and write limits in bytes and in IOPS, and whether the disk is part of backups. Disks can be resized and moved to another storage without downtime. |
@@ -294,6 +295,13 @@ holds the node token and the hypervisor credentials.
 - Machines: `GET|POST /api/machines`, and under `/api/machines/{machine}`:
   `GET`, `PATCH`, `DELETE`, `power`, `stats`, `interfaces`, `clone`,
   `template`, `migrate`, `disks/{slot}/resize`, `disks/{slot}/move`.
+- Existing guests: `GET /api/machines/importable` lists the guests on the node
+  that belong to no Panel, each one read in full; `POST /api/machines/import`
+  (`{"uuid": …, "id": 110}`) links one and answers with its specification,
+  snapshots, archives and reported addresses; `POST
+  /api/machines/{machine}/release` hands it back. Importing writes a single
+  tag and nothing else, so a guest that has been serving for years is linked
+  without being restarted, moved or renamed.
 - Snapshots: `GET|POST /api/machines/{machine}/snapshots`,
   `DELETE …/snapshots/{snapshot}`, `POST …/snapshots/{snapshot}/rollback`.
 - Backups: `GET /api/backups`, `DELETE /api/backups/{backup}` (for an archive

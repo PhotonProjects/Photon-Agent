@@ -166,6 +166,7 @@ pub fn build(state: AppState) -> Router {
     let machine_routes = Router::new()
         .route("/", get(machines::get_machine).patch(machines::patch_machine).delete(machines::delete_machine))
         .route("/power", post(machines::post_power))
+        .route("/release", post(machines::post_release))
         .route("/stats", get(machines::get_stats))
         .route("/interfaces", get(machines::get_interfaces))
         .route("/clone", post(machines::post_clone))
@@ -201,6 +202,10 @@ pub fn build(state: AppState) -> Router {
         .route("/api/deauthorize-user", post(system::post_deauthorize))
         .route("/api/revoke-token", post(system::post_revoke))
         .route("/api/machines", get(machines::list_machines).post(machines::post_machine))
+        // Both sit above `/api/machines/{machine}`, which only matches a
+        // uuid the Panel already has; a static segment wins over a parameter.
+        .route("/api/machines/importable", get(machines::list_importable))
+        .route("/api/machines/import", post(machines::post_import))
         .route("/api/backups", get(machines::list_backups))
         .route("/api/backups/{backup}", delete(machines::delete_any_backup))
         .route("/api/network/pools", get(network::get_pools))
@@ -339,7 +344,42 @@ fn resolve_client_ip(headers: &axum::http::HeaderMap, peer: IpAddr, proxies: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderMap;
+    use axum::http::{HeaderMap, Request};
+    use tower::ServiceExt as _;
+
+    /// The application over a driver nothing in these tests ever calls: what
+    /// is being checked is which route a path reaches, not what the handler
+    /// behind it would answer.
+    fn app() -> Router {
+        let mut cfg = config::Config::default();
+        cfg.hypervisor.proxmox.token_id = "root@pam!photon".into();
+        cfg.hypervisor.proxmox.token_secret = "secret".into();
+        let hypervisor = Arc::new(crate::hypervisor::Backend::from_config(&cfg).expect("a driver with a token"));
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let network = Arc::new(crate::network::Network::new(&cfg.network, root.path()).expect("empty bookkeeping"));
+        let manager = Arc::new(Manager::new(hypervisor, network, None));
+        let stats = Collector::new(Arc::clone(&manager));
+        build(AppState { manager, stats })
+    }
+
+    async fn status(method: Method, path: &str) -> StatusCode {
+        let request = Request::builder().method(method).uri(path).body(axum::body::Body::empty()).expect("a request");
+        app().oneshot(request).await.expect("the router answers").status()
+    }
+
+    /// 401 means the path matched a route and was stopped by the node token;
+    /// 404 means it matched nothing at all. Which is which is the whole test:
+    /// a route table that silently lost an endpoint answers the same as a
+    /// typo.
+    #[tokio::test]
+    async fn linking_an_existing_guest_has_routes_of_its_own() {
+        assert_eq!(status(Method::GET, "/api/machines/importable").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(Method::POST, "/api/machines/import").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(Method::POST, "/api/machines/7f1d2e1e-0000/release").await, StatusCode::UNAUTHORIZED);
+        // And the static segments did not swallow the machines themselves.
+        assert_eq!(status(Method::GET, "/api/machines/7f1d2e1e-0000").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(Method::GET, "/api/machines/importable/again").await, StatusCode::NOT_FOUND);
+    }
 
     fn resolve(forwarded: &[&str], peer: &str) -> String {
         let mut headers = HeaderMap::new();

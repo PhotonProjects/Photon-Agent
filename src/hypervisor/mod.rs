@@ -59,6 +59,9 @@ pub struct Capabilities {
     pub live_migration: bool,
     /// Machines can be turned into models to clone from.
     pub templates: bool,
+    /// Guests that already exist on the node can be taken over by the Panel
+    /// without being rebuilt.
+    pub import: bool,
     /// The processor model shown to the guest can be chosen.
     pub cpu_models: bool,
     /// Per-interface firewall.
@@ -255,11 +258,29 @@ pub trait Hypervisor: Send + Sync + 'static {
 
     // --- machines ----------------------------------------------------------
 
+    /// Every machine the Panel owns on this hypervisor.
     async fn list(&self) -> Result<Vec<Machine>>;
+    /// Machines that exist on the hypervisor but belong to no Panel: guests
+    /// that were there before the agent, or made by hand since.
+    ///
+    /// Read exactly like [`Hypervisor::list`], specification and all, so the
+    /// Panel can show what it would be taking on before it decides. Their
+    /// [`MachineId::uuid`] is empty — they have none until they are adopted.
+    async fn discover(&self) -> Result<Vec<Machine>>;
     /// Finds a machine by the Panel's identifier, asking the hypervisor
     /// rather than any index the agent keeps.
     async fn resolve(&self, uuid: &str) -> Result<MachineId>;
     async fn get(&self, id: &MachineId) -> Result<Machine>;
+    /// Writes the Panel's identifier onto a machine that had none.
+    ///
+    /// Nothing else about the machine is touched. Whatever it was running
+    /// keeps running, and an administrator who looks at it afterwards finds
+    /// the guest they built, with one more tag on it.
+    async fn adopt(&self, id: &MachineId, uuid: &str) -> Result<()>;
+    /// Takes the Panel's identifier back off a machine, leaving the machine
+    /// itself alone. The opposite of [`Hypervisor::adopt`], not of
+    /// [`Hypervisor::create`].
+    async fn release(&self, id: &MachineId) -> Result<()>;
     async fn create(&self, req: &CreateRequest) -> Result<(MachineId, TaskRef)>;
     /// Applies a specification to an existing machine. Fields the hypervisor
     /// only accepts on a stopped guest are refused while it runs.
@@ -419,8 +440,11 @@ dispatch! {
     next_id() -> u32;
 
     list() -> Vec<Machine>;
+    discover() -> Vec<Machine>;
     resolve(uuid: &str) -> MachineId;
     get(id: &MachineId) -> Machine;
+    adopt(id: &MachineId, uuid: &str) -> ();
+    release(id: &MachineId) -> ();
     create(req: &CreateRequest) -> (MachineId, TaskRef);
     reconfigure(id: &MachineId, spec: &MachineSpec) -> ();
     delete(id: &MachineId, opts: &DeleteOptions) -> TaskRef;

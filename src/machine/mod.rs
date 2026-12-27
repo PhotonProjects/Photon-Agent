@@ -13,6 +13,7 @@
 //! - **Consequences.** Addresses have to be bound and released, state changes
 //!   pushed to the Panel, and what happened written to the audit log.
 
+pub mod import;
 pub mod sync;
 
 use std::collections::HashMap;

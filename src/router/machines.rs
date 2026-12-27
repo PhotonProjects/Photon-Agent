@@ -17,6 +17,7 @@ use crate::hypervisor::{
     Backup, BackupOptions, CloneOptions, CreateRequest, DeleteOptions, MachineSpec, MigrateOptions, PowerAction,
     RestoreOptions, SnapshotOptions,
 };
+use crate::machine::import::ImportRequest;
 use crate::machine::{Actor, Manager};
 use crate::router::{ApiError, ApiResult, client_ip};
 use crate::stats::Collector;
@@ -81,6 +82,52 @@ pub async fn post_machine(
     let actor = actor(&headers, peer);
     let machine = manager.create(&request, &actor).await?;
     Ok(Json(json!(machine)))
+}
+
+/// Guests of the hypervisor that belong to no Panel.
+///
+/// What the Panel shows when someone asks to link a machine they already
+/// have: each entry is a complete machine, so the chooser can say what it is
+/// — four cores, two disks, running since Tuesday — rather than just a
+/// number.
+pub async fn list_importable(State(manager): State<Arc<Manager>>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({ "data": manager.importable().await? })))
+}
+
+/// Takes over one of them.
+///
+/// Answers with the whole machine — specification, snapshots, archives and
+/// the addresses the guest reports — because the Panel has nothing on record
+/// for a machine it did not create, and this is the one call that fills it in.
+pub async fn post_import(
+    State(manager): State<Arc<Manager>>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    Json(request): Json<ImportRequest>,
+) -> ApiResult<Json<Value>> {
+    if request.uuid.trim().is_empty() {
+        return Err(ApiError::bad_request("A machine must be given a uuid."));
+    }
+    if request.id == 0 {
+        return Err(ApiError::bad_request("The guest to import must be named by its hypervisor id."));
+    }
+    let actor = actor(&headers, peer);
+    Ok(Json(json!(manager.import(&request, &actor).await?)))
+}
+
+/// Stops managing a machine, without deleting anything.
+///
+/// Deliberately not `DELETE`: nothing is destroyed, the guest keeps running,
+/// and it can be imported again afterwards.
+pub async fn post_release(
+    State(manager): State<Arc<Manager>>,
+    Path(machine): Path<String>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+) -> ApiResult<Json<Value>> {
+    let actor = actor(&headers, peer);
+    let released = manager.release(&machine, &actor).await?;
+    Ok(Json(json!({ "released": true, "machine": released })))
 }
 
 pub async fn patch_machine(

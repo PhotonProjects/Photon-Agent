@@ -17,6 +17,13 @@
 //! local index rebuilds it from the hypervisor itself instead of orphaning
 //! everything it used to manage.
 //!
+//! The tag is also what separates the Panel's machines from the node's own.
+//! A guest that carries none belongs to whoever built it: it is never listed
+//! as the Panel's, never counted in its metrics, and nothing the Panel asks
+//! for can reach it. Writing that one tag is the whole of adopting a machine,
+//! and erasing it the whole of letting it go — which is why taking over a
+//! guest that has been serving for a year changes nothing about it.
+//!
 //! # One call rather than one call per machine
 //!
 //! Live usage comes from `/cluster/resources`, which carries CPU, memory,
@@ -148,15 +155,46 @@ impl Driver {
             .collect())
     }
 
-    /// Turns one cluster resource entry into an identity, when it has
-    /// everything needed to address the machine.
+    /// Turns one cluster resource entry into the identity of a machine the
+    /// Panel owns.
+    ///
+    /// A guest with no identifier tag is not one of them, so it is left out of
+    /// everything that walks this: the listing, the metrics, the reconcile
+    /// loop. [`Driver::discover`] is where those are found instead.
     fn id_of(&self, r: &model::Resource) -> Option<MachineId> {
+        let id = self.address_of(r)?;
+        (!id.uuid.is_empty()).then_some(id)
+    }
+
+    /// Where a machine is, whether or not the Panel knows it exists.
+    fn address_of(&self, r: &model::Resource) -> Option<MachineId> {
         Some(MachineId {
             uuid: r.tags.as_deref().and_then(|t| self.uuid_from_tags(t)).unwrap_or_default(),
             node: r.node.clone()?,
             id: u32::try_from(r.vmid?).ok()?,
             kind: if r.kind == "lxc" { MachineKind::Container } else { MachineKind::Qemu },
         })
+    }
+
+    /// Reads the configuration of each machine and builds the agent's view of
+    /// it, a few at a time.
+    ///
+    /// A machine that disappears between the listing and its configuration is
+    /// not an error: the rest are still reported.
+    async fn describe(&self, found: Vec<(model::Resource, MachineId)>) -> Vec<Machine> {
+        futures_util::stream::iter(found.into_iter().map(|(r, id)| async move {
+            match self.config_of(&id).await {
+                Ok(cfg) => Some(self.machine_from(&r, id, &cfg)),
+                Err(e) => {
+                    tracing::debug!(machine = %id, error = %e, "skipping a machine while listing");
+                    None
+                }
+            }
+        }))
+        .buffer_unordered(LIST_CONCURRENCY)
+        .filter_map(|m| async move { m })
+        .collect()
+        .await
     }
 
     /// Builds the agent's view of one machine from a cluster entry and its
@@ -400,6 +438,7 @@ impl Hypervisor for Driver {
             migration: true,
             live_migration: true,
             templates: true,
+            import: true,
             cpu_models: true,
             firewall: true,
             disk_move: true,
@@ -593,26 +632,27 @@ impl Hypervisor for Driver {
     }
 
     async fn list(&self) -> Result<Vec<Machine>> {
-        let resources = self.resources().await?;
-        let machines = futures_util::stream::iter(resources.into_iter().filter_map(|r| {
-            let id = self.id_of(&r)?;
-            Some(async move {
-                match self.config_of(&id).await {
-                    Ok(cfg) => Some(self.machine_from(&r, id, &cfg)),
-                    // A machine that disappears between the listing and its
-                    // configuration is not an error: report the rest.
-                    Err(e) => {
-                        tracing::debug!(machine = %id, error = %e, "skipping a machine while listing");
-                        None
-                    }
-                }
-            })
-        }))
-        .buffer_unordered(LIST_CONCURRENCY)
-        .filter_map(|m| async move { m })
-        .collect::<Vec<_>>()
-        .await;
-        Ok(machines)
+        let found =
+            self.resources().await?.into_iter().filter_map(|r| self.id_of(&r).map(|id| (r, id))).collect::<Vec<_>>();
+        Ok(self.describe(found).await)
+    }
+
+    /// Every guest of the node that answers to no Panel identifier.
+    ///
+    /// Nothing is held back: templates are offered — a model built by hand is
+    /// exactly what a Panel wants to clone from — and so is a machine the
+    /// hypervisor has locked for an operation of its own, with the lock shown.
+    /// An administrator looking for a guest they can see in Proxmox and not
+    /// here would have no way of telling why.
+    async fn discover(&self) -> Result<Vec<Machine>> {
+        let found = self
+            .resources()
+            .await?
+            .into_iter()
+            .filter(|r| self.id_of(r).is_none())
+            .filter_map(|r| self.address_of(&r).map(|id| (r, id)))
+            .collect::<Vec<_>>();
+        Ok(self.describe(found).await)
     }
 
     async fn get(&self, id: &MachineId) -> Result<Machine> {
@@ -644,6 +684,24 @@ impl Hypervisor for Driver {
             }
         }
         Ok(machine)
+    }
+
+    /// Adopting is retagging a machine that had no identifier: the same single
+    /// write a copy gets, on a guest nobody claimed.
+    async fn adopt(&self, id: &MachineId, uuid: &str) -> Result<()> {
+        self.retag(&MachineId { uuid: uuid.to_string(), ..id.clone() }, uuid).await
+    }
+
+    /// Erases the identifier, keeping every other tag the machine carries.
+    ///
+    /// The machine keeps running, keeps its disks and keeps its name. All that
+    /// changes is that this agent stops answering for it.
+    async fn release(&self, id: &MachineId) -> Result<()> {
+        let current = self.config_of(id).await?;
+        let kept = self.without_identifiers(&raw_str(&current, "tags").unwrap_or_default(), &id.uuid);
+        let params = vec![p("tags", kept.join(";"))];
+        self.client.put::<serde_json::Value>(&format!("{}/config", self.base(id)), &params).await?;
+        Ok(())
     }
 
     async fn create(&self, req: &CreateRequest) -> Result<(MachineId, TaskRef)> {
@@ -1409,6 +1467,41 @@ mod tests {
         // With nothing better, the prefixed tag is still the best guess: a
         // Panel is free to name its machines some other way.
         assert_eq!(d.uuid_from_tags("photon-staging;web").as_deref(), Some("staging"));
+    }
+
+    /// A `/cluster/resources` entry, as the hypervisor writes it.
+    fn resource(value: serde_json::Value) -> model::Resource {
+        serde_json::from_value(value).expect("a cluster resource entry")
+    }
+
+    #[test]
+    fn a_guest_that_carries_no_identifier_is_not_one_of_the_panels() {
+        let d = driver();
+        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
+        let ours = resource(serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 110, "tags": d.uuid_tag(uuid)}));
+        let theirs =
+            resource(serde_json::json!({"type": "lxc", "node": "pve1", "vmid": 100, "tags": "mail;production"}));
+
+        assert_eq!(d.id_of(&ours).map(|i| i.uuid).as_deref(), Some(uuid));
+        assert!(d.id_of(&theirs).is_none(), "a guest the node's owner built is not the panel's to list");
+
+        // It can still be addressed, which is what makes it importable: the
+        // Panel is shown where it is, and it has no identifier yet.
+        let address = d.address_of(&theirs).expect("an unclaimed guest still has a place");
+        assert_eq!(address.id, 100);
+        assert_eq!(address.kind, MachineKind::Container);
+        assert_eq!(address.uuid, "");
+    }
+
+    #[test]
+    fn importing_a_guest_adds_one_tag_and_releasing_it_takes_only_that_one_back() {
+        let d = driver();
+        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
+        // What an administrator wrote on their own machine survives both ways.
+        let before = "mail;production";
+        let adopted = d.tags_param(uuid, &d.without_identifiers(before, uuid));
+        assert_eq!(adopted, format!("mail;production;photon-{uuid}"));
+        assert_eq!(d.without_identifiers(&adopted, uuid).join(";"), before, "releasing leaves the machine as it was");
     }
 
     #[test]
