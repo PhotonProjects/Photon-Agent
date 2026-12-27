@@ -5,10 +5,10 @@
 <br>
 
 Photon Agent is the hypervisor control plane of **Photon Panel**. It is
-installed next to a hypervisor — Proxmox VE or Incus today — and gives the
-Panel one API to create, configure, power, snapshot, back up and watch
-virtual machines and containers, with a console and a DHCP server for the
-addresses it hands out.
+installed next to a hypervisor — Proxmox VE, Incus, libvirt or Virtualizor —
+and gives the Panel one API to create, configure, power, snapshot, back up and
+watch virtual machines and containers, with a console and a DHCP server for
+the addresses it hands out.
 
 It is written in **Rust** (tokio, axum, rustls). The agent is meant to be
 unnoticeable on a node whose memory and CPU belong to the guests: a single
@@ -38,35 +38,43 @@ A build carries one driver — see [One driver per build](#one-driver-per-build)
 — and reports what it can do, so the Panel greys out what the node will never
 accept instead of offering a button that always fails.
 
-The libvirt driver is for a host that runs plain QEMU/KVM with no management
-stack above it. libvirt manages domains and nothing else: there is no node
-status, no backup catalogue and no cloud-init in it, so the agent reads the
-host's own `/proc` for the first, says so plainly about the second, and leaves
-seeding to the image.
+The **libvirt** driver is for a host that runs plain QEMU/KVM with no
+management stack above it. libvirt manages domains and nothing else: there is
+no node status, no backup catalogue and no cloud-init in it, so the agent reads
+the host's own `/proc` for the first, says so plainly about the second, and
+leaves seeding to the image.
 
-| | Proxmox VE | Incus / LXD | libvirt |
-|---|---|---|---|
-| Virtual machines and containers | ✅ QEMU and LXC | ✅ QEMU and LXC | QEMU/KVM only |
-| Reached over | `https` on the management port | the daemon's unix socket, or `https` | the daemon's unix socket, or `ssh` |
-| Authenticated by | API token or ticket | socket permissions, or a client certificate | socket permissions, or an SSH key |
-| Identifier of a machine | guest number, reused | instance name | domain name |
-| A Panel machine is marked with | a tag | the `user.photon.uuid` key | an element in `<metadata>` |
-| Cloud-init | native settings plus raw documents | documents the agent renders | ✗ build it into the image |
-| Snapshots, live snapshots | ✅ | ✅ | ✅ |
-| Backups | ✅ vzdump, and a Proxmox Backup Server | ✅ archives, no restore in place | ✗ no archive catalogue |
-| Migration, live migration | ✅ | ✅ cluster members | ✅ to a named host |
-| Console | VNC, SPICE, serial | SPICE, serial | VNC, SPICE, serial over a socket |
-| Templates to clone from | ✅ | not needed: an instance is copied directly | ✅ marked by the agent |
-| CPU model, per-interface firewall | ✅ | ✗ | CPU model only |
-| Moving one disk between storages | ✅ | ✗ whole instances only | ✗ |
-| Linking a guest that already exists | ✅ | ✅ | ✅ |
+The **Virtualizor** driver is the odd one out, because the thing it drives is
+itself a control panel, with users, plans and IP pools of its own. The agent
+uses none of that: it asks Virtualizor for the virtual servers and leaves the
+panel's own bookkeeping to whoever runs it. Virtualizor has nowhere to put a
+Panel identifier — no tags, no labels, no key/value store — so the agent writes
+one line into the administrator's **notes** field and leaves everything else
+that was written there untouched.
+
+| | Proxmox VE | Incus / LXD | libvirt | Virtualizor |
+|---|---|---|---|---|
+| Virtual machines and containers | ✅ QEMU and LXC | ✅ QEMU and LXC | QEMU/KVM only | ✅ whatever the node runs |
+| Reached over | `https` on the management port | the daemon's unix socket, or `https` | the daemon's unix socket, or `ssh` | `https` on the master's port 4085 |
+| Authenticated by | API token or ticket | socket permissions, or a client certificate | socket permissions, or an SSH key | the admin API key and password |
+| Identifier of a machine | guest number, reused | instance name | domain name | `vpsid`, a number |
+| A Panel machine is marked with | a tag | the `user.photon.uuid` key | an element in `<metadata>` | a line in the admin notes |
+| Cloud-init | native settings plus raw documents | documents the agent renders | ✗ build it into the image | ✗ an OS template and a root password |
+| Snapshots, live snapshots | ✅ | ✅ | ✅ | ✗ archives only |
+| Backups | ✅ vzdump, and a Proxmox Backup Server | ✅ archives, no restore in place | ✗ no archive catalogue | ✅ per server, restored in place |
+| Migration, live migration | ✅ | ✅ cluster members | ✅ to a named host | ✗ it asks for the node's root password |
+| Console | VNC, SPICE, serial | SPICE, serial | VNC, SPICE, serial over a socket | VNC |
+| Templates to clone from | ✅ | not needed: an instance is copied directly | ✅ marked by the agent | not needed: a server is copied directly |
+| CPU model, per-interface firewall | ✅ | ✗ | CPU model only | ✗ |
+| Moving one disk between storages | ✅ | ✗ whole instances only | ✗ | ✗ whole servers only |
+| Linking a guest that already exists | ✅ | ✅ | ✅ | ✅ |
 
 ## Features
 
 The details below are what the Proxmox driver does, since it is the one
 most of these were built against; [Supported
-hypervisors](#supported-hypervisors) says where Incus differs, and the agent
-reports the difference to the Panel itself.
+hypervisors](#supported-hypervisors) says where the other three differ, and
+the agent reports the difference to the Panel itself.
 
 | Area | Details |
 |---|---|
@@ -92,8 +100,9 @@ reports the difference to the Panel itself.
 
 ### Requirements
 
-- A Proxmox VE 7, 8 or 9 node, or a host running Incus 6 (or LXD 5). The
-  agent is installed **on the node**, next to the API it drives.
+- A Proxmox VE 7, 8 or 9 node, a host running Incus 6 (or LXD 5) or plain
+  libvirt, or a Virtualizor master. The agent is installed **on the node**,
+  next to the API it drives.
 - Linux x86_64 or aarch64 with glibc 2.28 or newer, which every Proxmox
   release still supported satisfies. Alpine (musl) is not covered by the
   release binaries.
@@ -104,6 +113,9 @@ reports the difference to the Panel itself.
   `core.https_address` set and the agent's certificate trusted once with
   `incus config trust add`; the agent generates that certificate itself and
   prints its fingerprint on first start.
+- On Virtualizor: the **admin** API key and password from the master node's
+  Server Info page. The end-user pair, which answers on port 4083, sees only
+  one customer's servers and will not do.
 - `ca-certificates`, for HTTPS to the Panel and to Let's Encrypt.
 - Port 8090/tcp open (see [Firewall](#firewall)), and 67/udp when the DHCP
   server is enabled.
@@ -117,7 +129,7 @@ hypervisor, so its agent carries that driver and none of the others — see
 
 ```bash
 ARCH=$([ "$(uname -m)" = "x86_64" ] && echo amd64 || echo arm64)
-DRIVER=proxmox   # the hypervisor this node runs: proxmox, incus or libvirt
+DRIVER=proxmox   # this node's hypervisor: proxmox, incus, libvirt or virtualizor
 sudo curl -fL -o /usr/local/bin/photon-agent \
   "https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/photon-agent_linux_${ARCH}_${DRIVER}"
 sudo chmod 0755 /usr/local/bin/photon-agent
@@ -146,6 +158,7 @@ a cargo feature of the same name:
 cargo build --release --no-default-features --features proxmox
 cargo build --release --no-default-features --features incus
 cargo build --release --no-default-features --features libvirt
+cargo build --release --no-default-features --features virtualizor
 cargo build --release --features all-drivers     # every driver, for development
 ```
 
@@ -251,6 +264,31 @@ authenticates over SSH with the key of the user the agent runs as:
 
 ```bash
 sudo photon-agent config set hypervisor.libvirt.uri 'qemu+ssh://root@kvm-1.example.com/system'
+```
+
+#### Virtualizor
+
+The admin API key and password are on the master node's **Server Info** page,
+with the Master selected in the server dropdown. A Virtualizor master serves
+its API with a self-signed certificate, so pin its fingerprint — that API
+carries a credential which opens every virtual server on the node.
+
+```bash
+sudo photon-agent config set hypervisor.driver virtualizor
+sudo photon-agent config set hypervisor.virtualizor.endpoint https://127.0.0.1:4085
+sudo photon-agent config set hypervisor.virtualizor.api_key <admin API key>
+sudo photon-agent config set hypervisor.virtualizor.api_password <admin API password>
+# the fingerprint the master's certificate presents
+sudo photon-agent config set hypervisor.virtualizor.fingerprint <sha256>
+```
+
+A new virtual server is created under a Virtualizor user and, optionally, from
+one of its plans. Both are the panel's own bookkeeping, which the agent only
+has to name:
+
+```bash
+sudo photon-agent config set hypervisor.virtualizor.user_id 1
+sudo photon-agent config set hypervisor.virtualizor.plan_id 0
 ```
 
 ### Node configuration
@@ -368,7 +406,7 @@ holds the node token and the hypervisor credentials.
 | `system.log_directory` | `/var/log/photon-agent` | |
 | `system.sync_interval` | `60` | Seconds between two reconciliations with the hypervisor. |
 | `system.stats_interval` | `5` | Seconds between two metric collections. |
-| `hypervisor.driver` | `proxmox` | Which hypervisor to drive: `proxmox` or `incus`. Only the block of that driver is read and validated. |
+| `hypervisor.driver` | `proxmox` | Which hypervisor to drive: `proxmox`, `incus`, `libvirt` or `virtualizor`. Only the block of that driver is read and validated. |
 | `hypervisor.proxmox.endpoint` | `https://127.0.0.1:8006` | The API already listening on the node. |
 | `hypervisor.proxmox.node` | host name | Name of this node as the cluster knows it. |
 | `hypervisor.proxmox.token_id`, `token_secret` | empty | API token, `user@realm!tokenid`. |
@@ -387,10 +425,17 @@ holds the node token and the hypervisor credentials.
 | `hypervisor.libvirt.node` | host name | Name this node is known by. |
 | `hypervisor.libvirt.pool` | `default` | Storage pool a new disk is created in. |
 | `hypervisor.libvirt.network` | `default` | Network or bridge a new interface is attached to. |
+| `hypervisor.virtualizor.endpoint` | `https://127.0.0.1:4085` | The master's admin API. A bare host name is given `https://` and nothing else. |
+| `hypervisor.virtualizor.api_key`, `api_password` | empty | The **admin** pair from the master's Server Info page. Both are required. |
+| `hypervisor.virtualizor.node`, `server_id` | host name, `0` | Name and Virtualizor number of the node this agent is attached to. `0` is the master. |
+| `hypervisor.virtualizor.user_id`, `plan_id` | `0`, `0` | Virtualizor user and plan a new virtual server is created under. `0` leaves either to the panel. |
+| `hypervisor.virtualizor.storage` | empty | `st_uuid` a new disk lands on. Empty uses the node's primary storage. |
+| `hypervisor.virtualizor.ca_file`, `fingerprint` | empty | How the master's certificate is checked. It is self-signed, so pin the fingerprint. |
+| `hypervisor.virtualizor.cluster_wide` | `false` | Manage the virtual servers of every node the master knows rather than only the local one. |
 | `hypervisor.timeout`, `task_poll_interval`, `task_timeout` | `30`, `1000 ms`, `86400` | One API call, the poll interval of a running task, and how long a task may run before it is reported stuck. |
-| `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100; Incus names its instances and ignores this. |
+| `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100; Incus names its instances and libvirt and Virtualizor number theirs themselves, so all three ignore it. |
 | `machines.storage`, `cloudinit_storage`, `bridge` | `local-lvm`, same, `vmbr0` | Defaults when a request names none. The Incus driver falls back to the `default` profile when the node has no storage pool or network by those names. |
-| `machines.tag_prefix` | `photon` | Prefix of the tag that ties a machine to its Panel identifier. Incus has no tags and uses the `user.photon.uuid` key instead. |
+| `machines.tag_prefix` | `photon` | Prefix of the tag that ties a machine to its Panel identifier. Only Proxmox has tags: Incus uses the `user.photon.uuid` key, libvirt an element in `<metadata>`, and Virtualizor a line in the administrator's notes. |
 | `machines.max_console_connections` | `4` | Console websockets open at once per machine. |
 | `machines.shutdown_timeout` | `180` | Seconds a graceful shutdown is given. |
 | `backups.storage`, `mode`, `compression` | `local`, `snapshot`, `zstd` | Defaults of a backup job. A PBS is a storage of type `pbs` here. |

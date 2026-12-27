@@ -19,7 +19,7 @@ env:
   ZIG_VERSION: "0.17.1"
   # One build per hypervisor: a node installs the driver it runs and carries
   # none of the others. Kept in step with the cargo features in Cargo.toml.
-  PHOTON_DRIVERS: "proxmox incus libvirt"
+  PHOTON_DRIVERS: "proxmox incus libvirt virtualizor"
 
 jobs:
   release:

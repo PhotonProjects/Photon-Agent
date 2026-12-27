@@ -358,10 +358,13 @@ mod tests {
         cfg.hypervisor.driver = match crate::hypervisor::DRIVERS.first() {
             Some(&"incus") => config::Driver::Incus,
             Some(&"libvirt") => config::Driver::Libvirt,
+            Some(&"virtualizor") => config::Driver::Virtualizor,
             _ => config::Driver::Proxmox,
         };
         cfg.hypervisor.proxmox.token_id = "root@pam!photon".into();
         cfg.hypervisor.proxmox.token_secret = "secret".into();
+        cfg.hypervisor.virtualizor.api_key = "key".into();
+        cfg.hypervisor.virtualizor.api_password = "secret".into();
         let hypervisor = Arc::new(crate::hypervisor::Backend::from_config(&cfg).expect("a driver this build carries"));
         let root = tempfile::tempdir().expect("a temporary directory");
         let network = Arc::new(crate::network::Network::new(&cfg.network, root.path()).expect("empty bookkeeping"));

@@ -34,7 +34,7 @@
 //! convenience method at a time.
 
 pub mod error;
-#[cfg(any(feature = "incus", feature = "libvirt"))]
+#[cfg(any(feature = "incus", feature = "libvirt", feature = "virtualizor"))]
 pub mod host;
 #[cfg(feature = "incus")]
 pub mod incus;
@@ -42,14 +42,16 @@ pub mod incus;
 pub mod libvirt;
 #[cfg(feature = "proxmox")]
 pub mod proxmox;
-#[cfg(any(feature = "proxmox", feature = "incus"))]
+#[cfg(any(feature = "proxmox", feature = "incus", feature = "virtualizor"))]
 pub mod tls;
 pub mod types;
+#[cfg(feature = "virtualizor")]
+pub mod virtualizor;
 
-#[cfg(not(any(feature = "proxmox", feature = "incus", feature = "libvirt")))]
+#[cfg(not(any(feature = "proxmox", feature = "incus", feature = "libvirt", feature = "virtualizor")))]
 compile_error!(
     "photon-agent needs at least one hypervisor driver: build with --features proxmox, --features incus, \
-     --features libvirt, or --features all-drivers"
+     --features libvirt, --features virtualizor, or --features all-drivers"
 );
 
 /// The drivers this build carries, in the order they are offered.
@@ -64,6 +66,8 @@ pub const DRIVERS: &[&str] = &[
     "incus",
     #[cfg(feature = "libvirt")]
     "libvirt",
+    #[cfg(feature = "virtualizor")]
+    "virtualizor",
 ];
 
 pub use error::{HypervisorError, Result};
@@ -400,6 +404,8 @@ pub enum Backend {
     Incus(incus::Driver),
     #[cfg(feature = "libvirt")]
     Libvirt(libvirt::Driver),
+    #[cfg(feature = "virtualizor")]
+    Virtualizor(virtualizor::Driver),
 }
 
 /// The refusal a configuration earns when it names a driver this build does
@@ -435,6 +441,10 @@ impl Backend {
             config::Driver::Libvirt => Ok(Backend::Libvirt(libvirt::Driver::new(cfg)?)),
             #[cfg(not(feature = "libvirt"))]
             config::Driver::Libvirt => Err(not_in_this_build(config::Driver::Libvirt)),
+            #[cfg(feature = "virtualizor")]
+            config::Driver::Virtualizor => Ok(Backend::Virtualizor(virtualizor::Driver::new(cfg)?)),
+            #[cfg(not(feature = "virtualizor"))]
+            config::Driver::Virtualizor => Err(not_in_this_build(config::Driver::Virtualizor)),
         }
     }
 
@@ -485,6 +495,8 @@ macro_rules! dispatch {
                         Backend::Incus(d) => d.$name($($arg),*).await,
                         #[cfg(feature = "libvirt")]
                         Backend::Libvirt(d) => d.$name($($arg),*).await,
+                        #[cfg(feature = "virtualizor")]
+                        Backend::Virtualizor(d) => d.$name($($arg),*).await,
                     }
                 }
             )*
@@ -501,6 +513,8 @@ impl Backend {
             Backend::Incus(d) => d.driver_name(),
             #[cfg(feature = "libvirt")]
             Backend::Libvirt(d) => d.driver_name(),
+            #[cfg(feature = "virtualizor")]
+            Backend::Virtualizor(d) => d.driver_name(),
         }
     }
 
@@ -512,6 +526,8 @@ impl Backend {
             Backend::Incus(d) => d.capabilities(),
             #[cfg(feature = "libvirt")]
             Backend::Libvirt(d) => d.capabilities(),
+            #[cfg(feature = "virtualizor")]
+            Backend::Virtualizor(d) => d.capabilities(),
         }
     }
 
@@ -523,6 +539,8 @@ impl Backend {
             Backend::Incus(d) => d.local_node(),
             #[cfg(feature = "libvirt")]
             Backend::Libvirt(d) => d.local_node(),
+            #[cfg(feature = "virtualizor")]
+            Backend::Virtualizor(d) => d.local_node(),
         }
     }
 }

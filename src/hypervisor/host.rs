@@ -3,8 +3,9 @@
 //! Some hypervisors answer this and some do not. Proxmox does, because its
 //! API *is* the node's management plane. Incus reports what a machine is made
 //! of — `GET /1.0/resources` gives its processors and its memory — but not how
-//! busy it is, and libvirt has no notion of a node status at all: it manages
-//! domains, not the machine they run on.
+//! busy it is; libvirt has no notion of a node status at all, since it manages
+//! domains rather than the machine they run on; and Virtualizor answers for
+//! its master's whole cluster, which is a summary rather than a reading.
 //!
 //! The agent is installed on the node, so the answer is a file read away.
 //! Everything here is `/proc`, sampled between two calls where a rate is
@@ -73,16 +74,32 @@ pub fn load() -> [f64; 3] {
 
 /// Swap in use and swap in total, in bytes.
 pub fn swap() -> (u64, u64) {
-    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return (0, 0) };
-    let read = |key: &str| -> u64 {
-        text.lines()
-            .find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
-            .unwrap_or(0)
-            // `/proc/meminfo` counts in kibibytes.
-            * 1024
+    let total = meminfo("SwapTotal:");
+    (total.saturating_sub(meminfo("SwapFree:")), total)
+}
+
+/// Memory in use and memory in total, in bytes.
+///
+/// "In use" is everything that is not available to a process that asks for it,
+/// which counts the page cache as free — because it is. `MemFree` alone would
+/// report a healthy host as nearly full.
+pub fn memory() -> (u64, u64) {
+    let total = meminfo("MemTotal:");
+    let free = match meminfo("MemAvailable:") {
+        0 => meminfo("MemFree:"),
+        available => available,
     };
-    let total = read("SwapTotal:");
-    (total.saturating_sub(read("SwapFree:")), total)
+    (total.saturating_sub(free), total)
+}
+
+/// One counter of `/proc/meminfo`, in bytes.
+fn meminfo(key: &str) -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return 0 };
+    text.lines()
+        .find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
+        .unwrap_or(0)
+        // `/proc/meminfo` counts in kibibytes.
+        * 1024
 }
 
 /// Bytes used and bytes in total on the root filesystem.

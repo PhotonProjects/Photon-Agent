@@ -42,6 +42,8 @@ pub enum Driver {
     Incus,
     /// Plain QEMU/KVM through the host's own libvirt library.
     Libvirt,
+    /// Virtualizor, through its admin API on port 4085.
+    Virtualizor,
 }
 
 impl Driver {
@@ -50,6 +52,7 @@ impl Driver {
             Driver::Proxmox => "proxmox",
             Driver::Incus => "incus",
             Driver::Libvirt => "libvirt",
+            Driver::Virtualizor => "virtualizor",
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct HypervisorConfiguration {
     pub incus: IncusConfiguration,
     #[serde(default)]
     pub libvirt: LibvirtConfiguration,
+    #[serde(default)]
+    pub virtualizor: VirtualizorConfiguration,
     /// Seconds a single API call may take before it is given up on. Long
     /// running work (a backup, a clone) is not bounded by this: the API answers
     /// at once with a task identifier that the agent then polls.
@@ -86,6 +91,7 @@ impl Default for HypervisorConfiguration {
             proxmox: ProxmoxConfiguration::default(),
             incus: IncusConfiguration::default(),
             libvirt: LibvirtConfiguration::default(),
+            virtualizor: VirtualizorConfiguration::default(),
             timeout: 30,
             task_poll_interval: 1_000,
             task_timeout: 86_400,
@@ -240,6 +246,70 @@ impl Default for LibvirtConfiguration {
     }
 }
 
+/// Virtualizor admin API access (`hypervisor.virtualizor`).
+///
+/// Virtualizor is driven from its master node, which is where the agent is
+/// installed and where `endpoint` points by default. The credentials are the
+/// **admin** API key and password, which the master's Server Info page shows
+/// — not the end-user pair, which answers on port 4083 and sees only one
+/// customer's servers.
+///
+/// A Virtualizor master serves that API with a self-signed certificate, so a
+/// fresh installation needs either its `fingerprint` pinned or `insecure` set.
+/// Pin the fingerprint: the API carries a credential that opens every virtual
+/// server on the node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VirtualizorConfiguration {
+    /// Base URL of the admin API, without `/index.php`.
+    pub endpoint: String,
+    /// Admin API key, from the master node's Server Info page.
+    pub api_key: String,
+    pub api_password: String,
+    /// Name this node is known by. The host's own hostname when empty.
+    pub node: String,
+    /// Virtualizor's own number for it. `0` is the master, and a slave has
+    /// the number the Servers page gives it.
+    pub server_id: u32,
+    /// Virtualizor user a new virtual server is created under. `0` leaves the
+    /// choice to the panel.
+    pub user_id: u32,
+    /// Virtualizor plan a new virtual server is created from. `0` for none.
+    pub plan_id: u32,
+    /// Storage a new disk lands on, by Virtualizor's `st_uuid`. Empty uses
+    /// the node's primary storage.
+    pub storage: String,
+    /// PEM bundle the API certificate must chain to.
+    pub ca_file: String,
+    /// SHA-256 fingerprint of the API certificate, hex, with or without
+    /// colons. Checked instead of any chain when set.
+    pub fingerprint: String,
+    /// Accepts any API certificate. Never use outside a lab.
+    pub insecure: bool,
+    /// Manages the virtual servers of every node the master knows rather than
+    /// only the local one.
+    pub cluster_wide: bool,
+}
+
+impl Default for VirtualizorConfiguration {
+    fn default() -> Self {
+        Self {
+            endpoint: "https://127.0.0.1:4085".into(),
+            api_key: String::new(),
+            api_password: String::new(),
+            node: String::new(),
+            server_id: 0,
+            user_id: 0,
+            plan_id: 0,
+            storage: String::new(),
+            ca_file: String::new(),
+            fingerprint: String::new(),
+            insecure: false,
+            cluster_wide: false,
+        }
+    }
+}
+
 impl HypervisorConfiguration {
     pub fn normalise(&mut self) {
         let p = &mut self.proxmox;
@@ -268,6 +338,18 @@ impl HypervisorConfiguration {
         if l.uri.is_empty() {
             l.uri = "qemu:///system".into();
         }
+
+        let v = &mut self.virtualizor;
+        v.endpoint = v.endpoint.trim().trim_end_matches('/').to_string();
+        v.api_key = v.api_key.trim().to_string();
+        v.api_password = v.api_password.trim().to_string();
+        v.node = v.node.trim().to_string();
+        v.storage = v.storage.trim().to_string();
+        v.fingerprint = v.fingerprint.trim().replace([':', ' '], "").to_ascii_lowercase();
+        // The one Virtualizor listens on, so that naming the host is enough.
+        if !v.endpoint.is_empty() && !v.endpoint.contains("://") {
+            v.endpoint = format!("https://{}", v.endpoint);
+        }
     }
 
     /// Checks the settings of the driver that is actually in use.
@@ -280,6 +362,7 @@ impl HypervisorConfiguration {
             Driver::Proxmox => self.validate_proxmox()?,
             Driver::Incus => self.validate_incus()?,
             Driver::Libvirt => self.validate_libvirt()?,
+            Driver::Virtualizor => self.validate_virtualizor()?,
         }
         if self.timeout == 0 {
             bail!("hypervisor.timeout must be at least 1 second");
@@ -342,6 +425,26 @@ impl HypervisorConfiguration {
             );
         }
         Ok(())
+    }
+
+    fn validate_virtualizor(&self) -> Result<()> {
+        let v = &self.virtualizor;
+        if v.endpoint.is_empty() {
+            bail!("hypervisor.virtualizor.endpoint must not be empty; the master's admin API is on port 4085");
+        }
+        if !(v.endpoint.starts_with("https://") || v.endpoint.starts_with("http://")) {
+            bail!("hypervisor.virtualizor.endpoint must start with https:// or http://");
+        }
+        // There is no second way in. Without both of these every call is
+        // answered with the panel's login page, which is a confusing way to
+        // learn that a setting is missing.
+        if v.api_key.is_empty() || v.api_password.is_empty() {
+            bail!(
+                "hypervisor.virtualizor.api_key and hypervisor.virtualizor.api_password must be set; both are shown \
+                 on the master node's Server Info page"
+            );
+        }
+        check_fingerprint("hypervisor.virtualizor", &v.fingerprint, v.insecure)
     }
 }
 
@@ -459,6 +562,33 @@ mod tests {
 
         h.libvirt.uri = "qemu+ssh://root@kvm-1.example.com/system".into();
         h.validate().unwrap();
+    }
+
+    #[test]
+    fn a_virtualizor_node_needs_both_halves_of_its_admin_key() {
+        let mut h = HypervisorConfiguration { driver: Driver::Virtualizor, ..Default::default() };
+        h.normalise();
+        assert!(h.validate().is_err(), "there is no second way into a Virtualizor master");
+
+        h.virtualizor.api_key = "  key  ".into();
+        h.normalise();
+        assert_eq!(h.virtualizor.api_key, "key");
+        assert!(h.validate().is_err(), "half of the credentials is none of them");
+
+        h.virtualizor.api_password = "pass".into();
+        h.validate().unwrap();
+
+        // A bare host name is the master on the port it listens on.
+        h.virtualizor.endpoint = "virt.example.com:4085".into();
+        h.normalise();
+        assert_eq!(h.virtualizor.endpoint, "https://virt.example.com:4085");
+        h.validate().unwrap();
+
+        // The certificate is pinned the same way as everywhere else.
+        h.virtualizor.fingerprint = "AB:CD".into();
+        h.normalise();
+        assert_eq!(h.virtualizor.fingerprint, "abcd");
+        assert!(h.validate().is_err(), "that is not a digest");
     }
 
     #[test]

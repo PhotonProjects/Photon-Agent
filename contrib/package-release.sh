@@ -33,7 +33,7 @@ version=${version#v}
 
 # Kept in step with the cargo features in Cargo.toml and with
 # hypervisor::DRIVERS.
-drivers=${PHOTON_DRIVERS:-"proxmox incus libvirt"}
+drivers=${PHOTON_DRIVERS:-"proxmox incus libvirt virtualizor"}
 
 cd "$(dirname "$0")/.."
 mkdir -p "$out"

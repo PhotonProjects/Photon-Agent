@@ -275,9 +275,14 @@ mod verifier {
 
 /// Opens a TLS connection to `host:port` with the given configuration.
 ///
-/// Used for the console sockets, which are opened by hand rather than through
-/// an HTTP client. A bare address is a perfectly ordinary endpoint for a
-/// hypervisor API, so it is accepted as a server name rather than refused.
+/// Used for the console sockets of the hypervisors that serve one over TLS,
+/// which are opened by hand rather than through an HTTP client. A bare address
+/// is a perfectly ordinary endpoint for a hypervisor API, so it is accepted as
+/// a server name rather than refused.
+///
+/// Not every driver needs it: libvirt and Virtualizor both hand out a bare
+/// port that speaks VNC, and the agent dials that with no TLS of its own.
+#[cfg(any(feature = "proxmox", feature = "incus"))]
 pub async fn connect(
     config: Arc<rustls::ClientConfig>,
     host: &str,

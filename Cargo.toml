@@ -30,7 +30,11 @@ incus = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rcgen", "dep:
 # time rather than linking against it, so this build needs no libvirt on the
 # machine it is built on and the binary still starts on a host that has none.
 libvirt = ["dep:libloading", "dep:quick-xml"]
-all-drivers = ["proxmox", "incus", "libvirt"]
+# Virtualizor is one HTTP endpoint with an `act` parameter, so it needs nothing
+# the agent does not already carry beyond the fingerprint reader every pinned
+# certificate uses.
+virtualizor = ["dep:hex"]
+all-drivers = ["proxmox", "incus", "libvirt", "virtualizor"]
 
 # Use mimalloc as global allocator. Slightly faster allocations under heavy
 # load, but ~10 MiB more resident memory at idle than the tuned glibc malloc.
