@@ -366,6 +366,13 @@ In the other direction, the agent authenticates to the Panel with
   C library is needed at runtime.
 - The release profile uses fat LTO, one codegen unit and stripped symbols. The
   amd64 binary is about 10 MiB, with nothing else to install beside it.
+- Measured on the node it is developed against — Proxmox VE 9, ten guests,
+  statistics every 5 s, idle API — the agent's own memory is **2.3 MiB**
+  (`RssAnon`). Its whole resident set is 12.4 MiB, but 10.1 of those are the
+  memory-mapped executable: clean, file-backed pages the kernel reclaims under
+  pressure and shares between processes. Both numbers are worth quoting; only
+  the first is memory the agent is actually using, and a comparison that puts
+  one against the other's opposite is meaningless.
 
 ## Comparison with other agents
 
