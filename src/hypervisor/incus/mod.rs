@@ -48,6 +48,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use futures_util::StreamExt;
+
 use self::client::{Client, escape};
 use self::spec::{Defaults, UUID_KEY, kind_name, kind_of, sanitise_name, state_of};
 use super::error::{HypervisorError, Result};
@@ -297,6 +299,17 @@ fn profile_network(profile: &model::Profile) -> Option<&String> {
         .values()
         .find(|d| d.get("type").map(String::as_str) == Some("nic"))
         .and_then(|d| d.get("network").or_else(|| d.get("parent")))
+}
+
+/// What there is to say about one archive beyond when it was taken.
+fn notes(backup: &model::Backup) -> Option<String> {
+    let expiry = model::timestamp(&backup.expires_at);
+    let said = [
+        backup.instance_only.then(|| "without the instance's snapshots".to_string()),
+        (expiry > 0).then(|| format!("expires at {expiry}")),
+    ];
+    let said: Vec<String> = said.into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
 /// A name no instance of the project holds right now.
@@ -870,7 +883,10 @@ impl Hypervisor for Driver {
                 continue;
             }
             let state = instance.state.clone().unwrap_or_default();
-            let cpu_count = spec::read(instance).cpu.total();
+            let read = spec::read(instance);
+            // A guest with no limit of its own sees every processor the host
+            // has, which is what its usage has to be measured against.
+            let cpu_count = if read.cpu.cores > 0 { read.cpu.total() } else { host::processors() };
 
             // Incus counts processor time since the instance started, so a
             // fraction needs two readings. The first one after a restart of
@@ -907,7 +923,7 @@ impl Hypervisor for Driver {
                 memory_total: if state.memory.total > 0 {
                     state.memory.total as u64
                 } else {
-                    spec::read(instance).memory.size * (1 << 20)
+                    read.memory.size * (1 << 20)
                 },
                 disk: root.usage.max(0) as u64,
                 disk_total: root.total.max(0) as u64,
@@ -1012,10 +1028,12 @@ impl Hypervisor for Driver {
                     // worse than saying nothing.
                     size: 0,
                     format: b.optimized_storage.then(|| "optimized".to_string()),
-                    notes: b.instance_only.then(|| "without the instance's snapshots".to_string()),
-                    // There is no protection to set on an Incus archive, only an
-                    // expiry.
-                    protected: model::timestamp(&b.expires_at) == 0,
+                    notes: notes(&b),
+                    // There is nothing to protect an Incus archive with: it
+                    // has an expiry and no more. Reporting one as protected
+                    // would make it undeletable through the Panel for a
+                    // reason that does not exist.
+                    protected: false,
                     verified: None,
                     encrypted: false,
                 }
@@ -1072,7 +1090,13 @@ impl Hypervisor for Driver {
                 ));
             }
         };
-        let body = serde_json::json!({ "type": requested, "width": 80, "height": 25 });
+        // Incus allows one console session per instance and refuses the next
+        // one until the first lets go — and a session whose browser went away
+        // without closing cleanly holds on for as long as the daemon runs.
+        // Without `force` a single abandoned tab would lock the console of
+        // that machine for good, so the newest viewer takes it over, which is
+        // what a panel's user expects of a console they just asked for.
+        let body = serde_json::json!({ "type": requested, "width": 80, "height": 25, "force": true });
         let answer = self.client.post(&format!("{}/console", self.base(id)), &body).await?;
         let operation = answer.operation_id()?;
         let secrets: model::Operation =
@@ -1104,6 +1128,23 @@ impl Hypervisor for Driver {
             // not something a browser consumes, and the agent is a pump
             // rather than a protocol translator.
             return Err(HypervisorError::Unsupported("proxying a SPICE console"));
+        }
+        // The daemon holds the console back until every channel the operation
+        // declared has someone on it: the mirror onto the terminal waits for
+        // the control channel to be claimed before it writes a single byte.
+        // Nothing here resizes a terminal, so the channel is opened and then
+        // drained until the session ends — but opened it must be, or the
+        // console stays silent.
+        if let Some(control) = control_url(endpoint) {
+            match self.client.websocket(&control).await {
+                Ok(stream) => {
+                    tokio::spawn(async move {
+                        let mut stream = stream;
+                        while let Some(Ok(_)) = stream.next().await {}
+                    });
+                }
+                Err(e) => tracing::warn!(error = %e, "could not claim the console control channel"),
+            }
         }
         self.client.websocket(&endpoint.url).await
     }
@@ -1232,6 +1273,17 @@ fn remote_url(remote: &str) -> String {
     }
 }
 
+/// The address of the control channel of a console session.
+///
+/// Both channels are the same websocket of the same operation, told apart by
+/// the secret they are claimed with, so the control address is the one that
+/// was handed out with the other secret in it.
+fn control_url(endpoint: &ConsoleEndpoint) -> Option<String> {
+    let secret = endpoint.password.as_deref()?;
+    let (path, _) = endpoint.url.split_once("?secret=")?;
+    Some(format!("{path}?secret={}", escape(secret)))
+}
+
 /// Keeps the hardware address an interface was given.
 ///
 /// A specification that came back from the Panel without one would otherwise
@@ -1242,8 +1294,13 @@ fn keep_hardware_addresses(wanted: &MachineSpec, instance: &model::Instance) -> 
     let current = spec::nic_devices(&instance.devices);
     for (index, nic) in wanted.networks.iter_mut().enumerate() {
         if nic.mac.is_none()
-            && let Some((_, device)) = current.get(index)
-            && let Some(address) = device.get("hwaddr").and_then(|m| m.parse().ok())
+            && let Some((name, device)) = current.get(index)
+            // An address the daemon generated itself is not on the device: it
+            // lives in a volatile key of the instance.
+            && let Some(address) = device
+                .get("hwaddr")
+                .or_else(|| instance.config.get(&format!("volatile.{name}.hwaddr")))
+                .and_then(|m| m.parse().ok())
         {
             nic.mac = Some(address);
         }
@@ -1381,5 +1438,24 @@ mod tests {
 
         driver.cluster_wide = true;
         assert!(driver.ours("node-2"), "a cluster-wide agent answers for every member");
+    }
+
+    #[test]
+    fn the_control_channel_is_the_same_socket_claimed_with_the_other_secret() {
+        let mut endpoint = ConsoleEndpoint {
+            kind: ConsoleKind::Serial,
+            node: "node-1".into(),
+            url: "/1.0/operations/a-b-c/websocket?secret=aaaa".into(),
+            ticket: "aaaa".into(),
+            user: String::new(),
+            port: 0,
+            password: Some("bbbb".into()),
+        };
+        assert_eq!(control_url(&endpoint).as_deref(), Some("/1.0/operations/a-b-c/websocket?secret=bbbb"));
+
+        // An operation that declared no control channel is left alone rather
+        // than claimed twice with the same secret.
+        endpoint.password = None;
+        assert_eq!(control_url(&endpoint), None);
     }
 }

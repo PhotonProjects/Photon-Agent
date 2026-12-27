@@ -51,6 +51,14 @@ pub fn uptime_of(state: &InstanceState) -> u64 {
     (now - started).max(0) as u64
 }
 
+/// How many processors the host has.
+///
+/// Used where a guest has no limit of its own: it sees all of them, so that
+/// is what its usage is a fraction of.
+pub fn processors() -> u32 {
+    std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1)
+}
+
 /// The three load averages.
 pub fn load() -> [f64; 3] {
     let Ok(text) = std::fs::read_to_string("/proc/loadavg") else { return [0.0; 3] };

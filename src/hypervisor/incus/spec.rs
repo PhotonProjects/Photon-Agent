@@ -111,7 +111,7 @@ pub fn read(instance: &Instance) -> MachineSpec {
         cpu: read_cpu(c),
         memory: read_memory(c, kind),
         disks: read_disks(&instance.devices),
-        networks: read_networks(&instance.devices),
+        networks: read_networks(&instance.devices, c),
         // Incus boots whatever the image put there; there is no order to read
         // and no firmware to choose.
         boot: BootSpec::default(),
@@ -171,8 +171,14 @@ pub struct Defaults {
 
 // --- processors -------------------------------------------------------------
 
+/// Reads the processor settings of an instance.
+///
+/// `cores` is left at zero when the instance has no limit at all, which is
+/// what an Incus guest gets by default: it sees every processor the host has.
+/// Reading that back as one core would be a lie, and writing it back would
+/// pin a guest that was never pinned.
 fn read_cpu(c: &Config) -> CpuSpec {
-    let mut cpu = CpuSpec { model: "host".into(), ..CpuSpec::default() };
+    let mut cpu = CpuSpec { cores: 0, model: "host".into(), ..CpuSpec::default() };
     match c.get("limits.cpu").map(String::as_str) {
         // A plain count.
         Some(value) if value.parse::<u32>().is_ok() => cpu.cores = value.parse().unwrap_or(1),
@@ -206,6 +212,11 @@ fn read_cpu(c: &Config) -> CpuSpec {
 }
 
 fn write_cpu(cpu: &CpuSpec, kind: MachineKind, config: &mut Config) {
+    // No count and no pinning is a guest left to use the whole host, which is
+    // said by writing nothing at all.
+    if cpu.cores == 0 && cpu.affinity.as_deref().unwrap_or("").is_empty() {
+        return;
+    }
     match (&cpu.affinity, kind) {
         // Pinning is a container's; a virtual machine takes a count or a
         // topology and nothing else.
@@ -260,9 +271,14 @@ fn allowance_to_cores(allowance: &str) -> Option<f32> {
 
 // --- memory -----------------------------------------------------------------
 
+/// Reads the memory settings of an instance.
+///
+/// `size` is zero when the instance has no limit, for the same reason
+/// [`read_cpu`] leaves the core count at zero: an unlimited guest reported as
+/// a limited one would be given that limit the next time it was written back.
 fn read_memory(c: &Config, kind: MachineKind) -> MemorySpec {
     MemorySpec {
-        size: c.get("limits.memory").and_then(|v| bytes(v)).map(|b| b / (1 << 20)).unwrap_or(1024),
+        size: c.get("limits.memory").and_then(|v| bytes(v)).map(|b| b / (1 << 20)).unwrap_or(0),
         // Incus has no balloon floor: a guest is given an amount and keeps it.
         minimum: None,
         shares: None,
@@ -277,7 +293,9 @@ fn read_memory(c: &Config, kind: MachineKind) -> MemorySpec {
 }
 
 fn write_memory(memory: &MemorySpec, kind: MachineKind, config: &mut Config) {
-    config.insert("limits.memory".into(), format!("{}MiB", memory.size.max(1)));
+    if memory.size > 0 {
+        config.insert("limits.memory".into(), format!("{}MiB", memory.size));
+    }
     if kind == MachineKind::Container && memory.swap == Some(0) {
         config.insert("limits.memory.swap".into(), "false".into());
     }
@@ -528,16 +546,26 @@ fn throughput(bps: Option<u64>, iops: Option<u64>) -> Option<String> {
 
 // --- interfaces -------------------------------------------------------------
 
-fn read_networks(devices: &Devices) -> Vec<NicSpec> {
+/// Reads the interfaces of an instance.
+///
+/// An address the daemon handed out itself is not on the device: Incus keeps
+/// it in `volatile.<device>.hwaddr`, where it survives a restart and a
+/// rewrite of the device. Reading only the device key would report no address
+/// at all for every instance whose address nobody chose — which is most of
+/// them, and which is what the Panel's address bookkeeping is keyed on.
+fn read_networks(devices: &Devices, config: &Config) -> Vec<NicSpec> {
     nic_devices(devices)
         .into_iter()
         .enumerate()
-        .map(|(index, (_, d))| NicSpec {
+        .map(|(index, (name, d))| NicSpec {
             index: index as u8,
             // Incus gives a guest virtio and offers no choice.
             model: "virtio".into(),
             bridge: d.get("network").or_else(|| d.get("parent")).cloned().unwrap_or_default(),
-            mac: d.get("hwaddr").and_then(|m| m.parse().ok()),
+            mac: d
+                .get("hwaddr")
+                .or_else(|| config.get(&format!("volatile.{name}.hwaddr")))
+                .and_then(|m| m.parse().ok()),
             vlan: d.get("vlan").and_then(|v| v.parse().ok()),
             firewall: truth(d.get("security.mac_filtering")),
             rate: d.get("limits.egress").and_then(|r| bits(r)).map(|b| b / 8.0),
@@ -908,6 +936,52 @@ mod tests {
 
         let (_, devices) = write(&spec, MachineKind::Qemu, &base, &defaults);
         assert!(!devices["eth0"].contains_key("ipv4.address"), "a machine is addressed by cloud-init");
+    }
+
+    #[test]
+    fn a_guest_with_no_limits_keeps_none() {
+        // The default on Incus is no limit at all: the guest sees the whole
+        // host. Reading that back as one core and a gibibyte would hand it
+        // those limits the next time the Panel wrote it back.
+        let unlimited = instance(&[], serde_json::json!({"root": {"type": "disk", "path": "/", "pool": "default"}}));
+        let spec = read(&unlimited);
+        assert_eq!(spec.cpu.cores, 0, "no processor limit");
+        assert_eq!(spec.memory.size, 0, "no memory limit");
+
+        let defaults = Defaults { pool: "default".into(), network: "incusbr0".into() };
+        let (config, _) = write(&spec, MachineKind::Container, &unlimited, &defaults);
+        assert!(!config.contains_key("limits.cpu"), "and none is written back");
+        assert!(!config.contains_key("limits.memory"));
+
+        // A limit the Panel does name is written.
+        let limited = MachineSpec {
+            cpu: CpuSpec { cores: 4, ..CpuSpec::default() },
+            memory: MemorySpec { size: 2048, ..MemorySpec::default() },
+            ..MachineSpec::default()
+        };
+        let (config, _) = write(&limited, MachineKind::Container, &unlimited, &defaults);
+        assert_eq!(config.get("limits.cpu").map(String::as_str), Some("4"));
+        assert_eq!(config.get("limits.memory").map(String::as_str), Some("2048MiB"));
+    }
+
+    #[test]
+    fn an_address_the_daemon_chose_is_still_the_interfaces_address() {
+        // Incus keeps a hardware address it generated out of the device and
+        // in a volatile key, so a driver reading only the device would report
+        // no address for every instance whose address nobody chose.
+        let generated = instance(
+            &[("volatile.eth0.hwaddr", "10:66:6a:5c:33:ae")],
+            serde_json::json!({"eth0": {"type": "nic", "network": "incusbr0"}}),
+        );
+        let spec = read(&generated);
+        assert_eq!(spec.networks[0].mac.map(|m| m.to_string()).as_deref(), Some("10:66:6A:5C:33:AE"));
+
+        // One written on the device wins: that one was chosen.
+        let chosen = instance(
+            &[("volatile.eth0.hwaddr", "10:66:6a:5c:33:ae")],
+            serde_json::json!({"eth0": {"type": "nic", "network": "incusbr0", "hwaddr": "02:00:00:00:00:01"}}),
+        );
+        assert_eq!(read(&chosen).networks[0].mac.map(|m| m.to_string()).as_deref(), Some("02:00:00:00:00:01"));
     }
 
     #[test]
