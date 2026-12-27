@@ -20,12 +20,17 @@ path = "src/main.rs"
 # actually does. `all-drivers` exists for development and for the test suite,
 # which has to exercise every translation layer at once.
 default = ["proxmox"]
-proxmox = []
+proxmox = ["dep:hex"]
 # Incus talks over a unix socket, which no HTTP client in this tree can reach,
 # so it brings the one that can. All three crates are linked anyway as
 # dependencies of reqwest; naming them here only makes them addressable.
-incus = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rcgen"]
-all-drivers = ["proxmox", "incus"]
+incus = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rcgen", "dep:hex"]
+# libvirt has no HTTP API: it is a C library, and its daemon speaks a binary
+# protocol of its own. The driver opens the host's own `libvirt.so` at run
+# time rather than linking against it, so this build needs no libvirt on the
+# machine it is built on and the binary still starts on a host that has none.
+libvirt = ["dep:libloading", "dep:quick-xml"]
+all-drivers = ["proxmox", "incus", "libvirt"]
 
 # Use mimalloc as global allocator. Slightly faster allocations under heavy
 # load, but ~10 MiB more resident memory at idle than the tuned glibc malloc.
@@ -73,6 +78,14 @@ http-body-util = { version = "0.1", optional = true }
 # agent driving a remote daemon has to have one of its own. Linked already by
 # instant-acme, which builds the agent's own HTTPS certificate with it.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"], optional = true }
+# Opens the host's `libvirt.so` at run time. The alternative, linking against
+# it, would put libvirt's headers in the way of every build of the agent and
+# its shared object in the way of every start of it.
+libloading = { version = "0.8", optional = true }
+# A libvirt domain is XML, and one the agent must give back with everything it
+# does not model still in it — so it is read as a tree and written back as
+# one, never through a struct that would quietly drop the rest.
+quick-xml = { version = "0.38", default-features = false, optional = true }
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
@@ -93,7 +106,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 ipnet = { version = "2", features = ["serde"] }
 percent-encoding = "2"
 base64 = "0.22"
-hex = "0.4"
+# Only the drivers that pin a certificate by its fingerprint read one.
+hex = { version = "0.4", optional = true }
 sha2 = "0.11"
 hmac = "0.13"
 

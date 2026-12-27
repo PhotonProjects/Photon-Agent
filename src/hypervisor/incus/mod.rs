@@ -40,7 +40,6 @@
 
 mod client;
 mod cloudinit;
-mod host;
 mod model;
 mod spec;
 
@@ -53,6 +52,7 @@ use futures_util::StreamExt;
 use self::client::{Client, escape};
 use self::spec::{Defaults, UUID_KEY, kind_name, kind_of, sanitise_name, state_of};
 use super::error::{HypervisorError, Result};
+use super::host;
 use super::types::*;
 use super::{
     BackupOptions, Capabilities, CloneOptions, CreateRequest, CreateSource, DeleteOptions, GuestInterface, Hypervisor,
@@ -194,7 +194,7 @@ impl Driver {
             id: self.address_of(instance),
             name: instance.name.clone(),
             state: state_of(&instance.status),
-            uptime: instance.state.as_ref().map(host::uptime_of).unwrap_or(0),
+            uptime: instance.state.as_ref().map(model::uptime_of).unwrap_or(0),
             // Incus copies an instance directly, so it has no object that is
             // a model and not a machine.
             template: false,
@@ -933,7 +933,7 @@ impl Hypervisor for Driver {
                 // but not its disk traffic.
                 disk_read: 0,
                 disk_write: 0,
-                uptime: host::uptime_of(&state),
+                uptime: model::uptime_of(&state),
             });
         }
 

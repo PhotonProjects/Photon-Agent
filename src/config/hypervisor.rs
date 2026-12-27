@@ -40,6 +40,8 @@ pub enum Driver {
     Proxmox,
     /// Incus, and the LXD it was forked from, through their `/1.0` API.
     Incus,
+    /// Plain QEMU/KVM through the host's own libvirt library.
+    Libvirt,
 }
 
 impl Driver {
@@ -47,6 +49,7 @@ impl Driver {
         match self {
             Driver::Proxmox => "proxmox",
             Driver::Incus => "incus",
+            Driver::Libvirt => "libvirt",
         }
     }
 }
@@ -63,6 +66,8 @@ pub struct HypervisorConfiguration {
     pub driver: Driver,
     pub proxmox: ProxmoxConfiguration,
     pub incus: IncusConfiguration,
+    #[serde(default)]
+    pub libvirt: LibvirtConfiguration,
     /// Seconds a single API call may take before it is given up on. Long
     /// running work (a backup, a clone) is not bounded by this: the API answers
     /// at once with a task identifier that the agent then polls.
@@ -80,6 +85,7 @@ impl Default for HypervisorConfiguration {
             driver: Driver::Proxmox,
             proxmox: ProxmoxConfiguration::default(),
             incus: IncusConfiguration::default(),
+            libvirt: LibvirtConfiguration::default(),
             timeout: 30,
             task_poll_interval: 1_000,
             task_timeout: 86_400,
@@ -199,6 +205,41 @@ impl IncusConfiguration {
     }
 }
 
+/// libvirt access (`hypervisor.libvirt`).
+///
+/// The defaults describe the usual installation: the host's own daemon,
+/// reached over its unix socket, which is what `qemu:///system` means. Who
+/// may use that socket is decided by its permissions, so the agent's service
+/// unit is what grants it access — there is no token and no password here.
+///
+/// `uri` is libvirt's own connection string, so a daemon on another machine
+/// is named the way `virsh -c` names one: `qemu+ssh://root@node/system`. That
+/// path authenticates over SSH with the key of the user the agent runs as.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibvirtConfiguration {
+    /// Connection string, in libvirt's own form.
+    pub uri: String,
+    /// Name this node is known by. The host's own hostname when empty.
+    pub node: String,
+    /// Storage pool a new disk is created in.
+    pub pool: String,
+    /// Network or bridge a new interface is attached to.
+    pub network: String,
+}
+
+impl Default for LibvirtConfiguration {
+    fn default() -> Self {
+        Self {
+            uri: "qemu:///system".into(),
+            node: String::new(),
+            // The two every libvirt installation starts with.
+            pool: "default".into(),
+            network: "default".into(),
+        }
+    }
+}
+
 impl HypervisorConfiguration {
     pub fn normalise(&mut self) {
         let p = &mut self.proxmox;
@@ -218,6 +259,15 @@ impl HypervisorConfiguration {
             i.project = "default".into();
         }
         i.fingerprint = i.fingerprint.trim().replace([':', ' '], "").to_ascii_lowercase();
+
+        let l = &mut self.libvirt;
+        l.uri = l.uri.trim().to_string();
+        l.node = l.node.trim().to_string();
+        l.pool = l.pool.trim().to_string();
+        l.network = l.network.trim().to_string();
+        if l.uri.is_empty() {
+            l.uri = "qemu:///system".into();
+        }
     }
 
     /// Checks the settings of the driver that is actually in use.
@@ -229,6 +279,7 @@ impl HypervisorConfiguration {
         match self.driver {
             Driver::Proxmox => self.validate_proxmox()?,
             Driver::Incus => self.validate_incus()?,
+            Driver::Libvirt => self.validate_libvirt()?,
         }
         if self.timeout == 0 {
             bail!("hypervisor.timeout must be at least 1 second");
@@ -274,6 +325,23 @@ impl HypervisorConfiguration {
             }
         }
         check_fingerprint("hypervisor.incus", &i.fingerprint, i.insecure)
+    }
+
+    fn validate_libvirt(&self) -> Result<()> {
+        let l = &self.libvirt;
+        if l.uri.is_empty() {
+            bail!("hypervisor.libvirt.uri must not be empty; the host's own daemon is qemu:///system");
+        }
+        // Every libvirt URI names a driver before the colon. Catching this
+        // here is the difference between a sentence and a connection that
+        // fails somewhere inside the library.
+        if !l.uri.contains(':') {
+            bail!(
+                "hypervisor.libvirt.uri must be a libvirt connection string such as qemu:///system or \
+                 qemu+ssh://root@node/system"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -368,6 +436,29 @@ mod tests {
         h.validate().unwrap();
         h.incus.client_certificate = String::new();
         assert!(h.validate().is_err(), "a remote daemon knows the agent by its certificate alone");
+    }
+
+    #[test]
+    fn a_libvirt_node_is_checked_against_libvirts_own_vocabulary() {
+        let mut h = HypervisorConfiguration { driver: Driver::Libvirt, ..Default::default() };
+        h.normalise();
+        h.validate().unwrap();
+        assert_eq!(h.libvirt.uri, "qemu:///system", "the host's own daemon is the default");
+
+        // An empty setting is filled in rather than refused: a node that
+        // names no daemon means its own.
+        h.libvirt.uri = "   ".into();
+        h.normalise();
+        assert_eq!(h.libvirt.uri, "qemu:///system");
+        h.validate().unwrap();
+
+        // A host name is not a connection string, and libvirt would fail
+        // somewhere deeper with nothing to say about it.
+        h.libvirt.uri = "kvm-1.example.com".into();
+        assert!(h.validate().is_err(), "a libvirt uri names a driver before the colon");
+
+        h.libvirt.uri = "qemu+ssh://root@kvm-1.example.com/system".into();
+        h.validate().unwrap();
     }
 
     #[test]

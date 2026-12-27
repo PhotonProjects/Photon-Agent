@@ -480,9 +480,24 @@ pub fn timestamp(value: &Option<String>) -> i64 {
     }
 }
 
+/// Seconds since an instance started.
+///
+/// Incus records the moment rather than the duration, and writes the zero
+/// date for an instance that is not running.
+pub fn uptime_of(state: &InstanceState) -> u64 {
+    crate::hypervisor::host::since(timestamp(&state.start_time))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_instance_that_never_started_has_no_uptime() {
+        let stopped = InstanceState { start_time: Some("0001-01-01T00:00:00Z".into()), ..Default::default() };
+        assert_eq!(uptime_of(&stopped), 0);
+        assert_eq!(uptime_of(&InstanceState::default()), 0);
+    }
 
     #[test]
     fn an_operation_knows_when_it_is_over_and_why() {

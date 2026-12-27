@@ -946,10 +946,149 @@ impl tokio::io::AsyncWrite for Transport {
 
 /// A console session, once it has been opened.
 ///
-/// A websocket because that is what every hypervisor worth proxying offers
-/// and what a browser can consume unchanged; the agent is a pump between the
-/// two, not a protocol translator.
-pub type ConsoleStream = tokio_tungstenite::WebSocketStream<Transport>;
+/// Two shapes, because hypervisors offer two. Proxmox and Incus both serve a
+/// console over a websocket of their own, which is what a browser consumes
+/// unchanged and what this agent only has to forward. libvirt serves none:
+/// its domains listen on a bare TCP port for VNC, for SPICE, and for a serial
+/// device told to be a socket, and a bare port has no framing at all.
+///
+/// So that the proxy above stays one loop over messages, the bare stream is
+/// given the only framing that is correct for a byte stream: every read is one
+/// binary message, and every binary message written is its payload and
+/// nothing else. A console is a byte stream in both cases; this is where the
+/// difference stops.
+pub enum ConsoleStream {
+    Websocket(Box<tokio_tungstenite::WebSocketStream<Transport>>),
+    Raw(Box<RawConsole>),
+}
+
+impl ConsoleStream {
+    pub fn websocket(stream: tokio_tungstenite::WebSocketStream<Transport>) -> Self {
+        Self::Websocket(Box::new(stream))
+    }
+
+    pub fn raw(transport: Transport) -> Self {
+        Self::Raw(Box::new(RawConsole { transport, buffer: vec![0; 16 * 1024], pending: Vec::new() }))
+    }
+}
+
+/// A console that is a socket and nothing more.
+pub struct RawConsole {
+    transport: Transport,
+    /// Reused across reads: a console delivers small bursts very often, and a
+    /// fresh allocation per keystroke would be a waste of a node's memory
+    /// bandwidth for no gain.
+    buffer: Vec<u8>,
+    /// What has been handed to the sink but not yet taken by the socket. A
+    /// `Sink` accepts a message without being allowed to block, so the write
+    /// itself has to wait for a flush.
+    pending: Vec<u8>,
+}
+
+impl futures_util::Stream for ConsoleStream {
+    type Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use tokio::io::AsyncRead as _;
+        match self.get_mut() {
+            ConsoleStream::Websocket(stream) => std::pin::Pin::new(stream.as_mut()).poll_next(cx),
+            ConsoleStream::Raw(console) => {
+                let console = console.as_mut();
+                let mut buffer = tokio::io::ReadBuf::new(&mut console.buffer);
+                match std::pin::Pin::new(&mut console.transport).poll_read(cx, &mut buffer) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e.into()))),
+                    // A read of nothing is the far end closing, which on a
+                    // socket is the only end-of-stream there is.
+                    std::task::Poll::Ready(Ok(())) if buffer.filled().is_empty() => std::task::Poll::Ready(None),
+                    std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Some(Ok(
+                        tokio_tungstenite::tungstenite::Message::binary(buffer.filled().to_vec()),
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+impl futures_util::Sink<tokio_tungstenite::tungstenite::Message> for ConsoleStream {
+    type Error = tokio_tungstenite::tungstenite::Error;
+
+    fn poll_ready(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            ConsoleStream::Websocket(stream) => std::pin::Pin::new(stream.as_mut()).poll_ready(cx),
+            ConsoleStream::Raw(_) => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn start_send(
+        self: std::pin::Pin<&mut Self>,
+        message: tokio_tungstenite::tungstenite::Message,
+    ) -> Result<(), Self::Error> {
+        use tokio_tungstenite::tungstenite::Message;
+        match self.get_mut() {
+            ConsoleStream::Websocket(stream) => std::pin::Pin::new(stream.as_mut()).start_send(message),
+            ConsoleStream::Raw(console) => {
+                let payload = match message {
+                    Message::Binary(data) => data,
+                    Message::Text(text) => text.into(),
+                    // Keep-alives and closes are the websocket's own
+                    // housekeeping and mean nothing to a socket; the close
+                    // the far end is owed is the one `poll_close` sends.
+                    _ => return Ok(()),
+                };
+                console.pending.extend_from_slice(&payload);
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        use tokio::io::AsyncWrite as _;
+        match self.get_mut() {
+            ConsoleStream::Websocket(stream) => std::pin::Pin::new(stream.as_mut()).poll_flush(cx),
+            ConsoleStream::Raw(console) => {
+                let console = console.as_mut();
+                while !console.pending.is_empty() {
+                    match std::pin::Pin::new(&mut console.transport).poll_write(cx, &console.pending) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e.into())),
+                        // A socket that takes nothing is one that is going
+                        // away; waiting for it to take more never ends.
+                        std::task::Poll::Ready(Ok(0)) => {
+                            return std::task::Poll::Ready(Err(
+                                std::io::Error::from(std::io::ErrorKind::WriteZero).into()
+                            ));
+                        }
+                        std::task::Poll::Ready(Ok(written)) => console.pending.drain(..written),
+                    };
+                }
+                std::pin::Pin::new(&mut console.transport).poll_flush(cx).map_err(Into::into)
+            }
+        }
+    }
+
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        use tokio::io::AsyncWrite as _;
+        match self.get_mut() {
+            ConsoleStream::Websocket(stream) => std::pin::Pin::new(stream.as_mut()).poll_close(cx),
+            ConsoleStream::Raw(console) => {
+                std::pin::Pin::new(&mut console.as_mut().transport).poll_shutdown(cx).map_err(Into::into)
+            }
+        }
+    }
+}
 
 /// A long running operation the hypervisor accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -34,17 +34,22 @@
 //! convenience method at a time.
 
 pub mod error;
+#[cfg(any(feature = "incus", feature = "libvirt"))]
+pub mod host;
 #[cfg(feature = "incus")]
 pub mod incus;
+#[cfg(feature = "libvirt")]
+pub mod libvirt;
 #[cfg(feature = "proxmox")]
 pub mod proxmox;
+#[cfg(any(feature = "proxmox", feature = "incus"))]
 pub mod tls;
 pub mod types;
 
-#[cfg(not(any(feature = "proxmox", feature = "incus")))]
+#[cfg(not(any(feature = "proxmox", feature = "incus", feature = "libvirt")))]
 compile_error!(
-    "photon-agent needs at least one hypervisor driver: build with --features proxmox, --features incus, or \
-     --features all-drivers"
+    "photon-agent needs at least one hypervisor driver: build with --features proxmox, --features incus, \
+     --features libvirt, or --features all-drivers"
 );
 
 /// The drivers this build carries, in the order they are offered.
@@ -57,6 +62,8 @@ pub const DRIVERS: &[&str] = &[
     "proxmox",
     #[cfg(feature = "incus")]
     "incus",
+    #[cfg(feature = "libvirt")]
+    "libvirt",
 ];
 
 pub use error::{HypervisorError, Result};
@@ -391,6 +398,8 @@ pub enum Backend {
     Proxmox(proxmox::Driver),
     #[cfg(feature = "incus")]
     Incus(incus::Driver),
+    #[cfg(feature = "libvirt")]
+    Libvirt(libvirt::Driver),
 }
 
 /// The refusal a configuration earns when it names a driver this build does
@@ -422,6 +431,10 @@ impl Backend {
             config::Driver::Incus => Ok(Backend::Incus(incus::Driver::new(cfg)?)),
             #[cfg(not(feature = "incus"))]
             config::Driver::Incus => Err(not_in_this_build(config::Driver::Incus)),
+            #[cfg(feature = "libvirt")]
+            config::Driver::Libvirt => Ok(Backend::Libvirt(libvirt::Driver::new(cfg)?)),
+            #[cfg(not(feature = "libvirt"))]
+            config::Driver::Libvirt => Err(not_in_this_build(config::Driver::Libvirt)),
         }
     }
 
@@ -470,6 +483,8 @@ macro_rules! dispatch {
                         Backend::Proxmox(d) => d.$name($($arg),*).await,
                         #[cfg(feature = "incus")]
                         Backend::Incus(d) => d.$name($($arg),*).await,
+                        #[cfg(feature = "libvirt")]
+                        Backend::Libvirt(d) => d.$name($($arg),*).await,
                     }
                 }
             )*
@@ -484,6 +499,8 @@ impl Backend {
             Backend::Proxmox(d) => d.driver_name(),
             #[cfg(feature = "incus")]
             Backend::Incus(d) => d.driver_name(),
+            #[cfg(feature = "libvirt")]
+            Backend::Libvirt(d) => d.driver_name(),
         }
     }
 
@@ -493,6 +510,8 @@ impl Backend {
             Backend::Proxmox(d) => d.capabilities(),
             #[cfg(feature = "incus")]
             Backend::Incus(d) => d.capabilities(),
+            #[cfg(feature = "libvirt")]
+            Backend::Libvirt(d) => d.capabilities(),
         }
     }
 
@@ -502,6 +521,8 @@ impl Backend {
             Backend::Proxmox(d) => d.local_node(),
             #[cfg(feature = "incus")]
             Backend::Incus(d) => d.local_node(),
+            #[cfg(feature = "libvirt")]
+            Backend::Libvirt(d) => d.local_node(),
         }
     }
 }

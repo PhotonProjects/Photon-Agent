@@ -1,16 +1,21 @@
 //! What the host itself is doing, read from the host itself.
 //!
-//! Incus reports what a machine is made of — `GET /1.0/resources` gives its
-//! processors and its memory — but not how busy it is. Proxmox answers that
-//! question in its API because its API *is* the node's management plane;
-//! Incus is a container manager and has no such endpoint.
+//! Some hypervisors answer this and some do not. Proxmox does, because its
+//! API *is* the node's management plane. Incus reports what a machine is made
+//! of — `GET /1.0/resources` gives its processors and its memory — but not how
+//! busy it is, and libvirt has no notion of a node status at all: it manages
+//! domains, not the machine they run on.
 //!
 //! The agent is installed on the node, so the answer is a file read away.
 //! Everything here is `/proc`, sampled between two calls where a rate is
 //! needed, and every function degrades to zero rather than failing: a node
 //! status missing its load average is still worth answering.
-
-use crate::hypervisor::incus::model::InstanceState;
+//!
+//! Not every driver asks for every fact here: one whose hypervisor reports
+//! the host itself needs none of it, and one that numbers its guests needs no
+//! uptime arithmetic. The module is kept whole rather than cut down to the
+//! driver a build happens to carry.
+#![allow(dead_code)]
 
 /// One reading of the host's processor counters.
 #[derive(Debug, Clone, Copy)]
@@ -21,7 +26,8 @@ pub struct Sample {
     idle: u64,
 }
 
-/// The host's name, which is what a standalone Incus daemon calls its node.
+/// The host's name, which is what a daemon with no cluster of its own calls
+/// its node.
 pub fn name() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -38,17 +44,16 @@ pub fn uptime() -> u64 {
         .unwrap_or(0.0) as u64
 }
 
-/// Seconds since an instance started.
+/// Seconds since a moment, or zero if it never happened.
 ///
-/// Incus records the moment rather than the duration, and writes the zero
-/// date for an instance that is not running.
-pub fn uptime_of(state: &InstanceState) -> u64 {
-    let started = super::model::timestamp(&state.start_time);
+/// A hypervisor that records when a guest started rather than how long it has
+/// been up leaves the subtraction to its driver, and they all want the same
+/// one.
+pub fn since(started: i64) -> u64 {
     if started <= 0 {
         return 0;
     }
-    let now = chrono::Utc::now().timestamp();
-    (now - started).max(0) as u64
+    (chrono::Utc::now().timestamp() - started).max(0) as u64
 }
 
 /// How many processors the host has.
@@ -171,9 +176,10 @@ mod tests {
     }
 
     #[test]
-    fn an_instance_that_never_started_has_no_uptime() {
-        let stopped = InstanceState { start_time: Some("0001-01-01T00:00:00Z".into()), ..Default::default() };
-        assert_eq!(uptime_of(&stopped), 0);
-        assert_eq!(uptime_of(&InstanceState::default()), 0);
+    fn a_guest_that_never_started_has_no_uptime() {
+        assert_eq!(since(0), 0, "the zero date is not a moment in the past");
+        assert_eq!(since(-1), 0);
+        let a_minute_ago = chrono::Utc::now().timestamp() - 60;
+        assert!((59..=61).contains(&since(a_minute_ago)));
     }
 }

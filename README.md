@@ -38,22 +38,28 @@ A build carries one driver — see [One driver per build](#one-driver-per-build)
 — and reports what it can do, so the Panel greys out what the node will never
 accept instead of offering a button that always fails.
 
-| | Proxmox VE | Incus / LXD |
-|---|---|---|
-| Virtual machines and containers | ✅ QEMU and LXC | ✅ QEMU and LXC |
-| Reached over | `https` on the management port | the daemon's unix socket, or `https` |
-| Authenticated by | API token or ticket | socket permissions, or a client certificate |
-| Identifier of a machine | guest number, reused | instance name |
-| A Panel machine is marked with | a tag | the `user.photon.uuid` key |
-| Cloud-init | native settings plus raw documents | documents the agent renders |
-| Snapshots, live snapshots | ✅ | ✅ |
-| Backups | ✅ vzdump, and a Proxmox Backup Server | ✅ archives, no restore in place |
-| Migration, live migration | ✅ | ✅ cluster members |
-| Console | VNC, SPICE, serial | SPICE, serial |
-| Templates to clone from | ✅ | not needed: an instance is copied directly |
-| CPU model, per-interface firewall | ✅ | ✗ |
-| Moving one disk between storages | ✅ | ✗ whole instances only |
-| Linking a guest that already exists | ✅ | ✅ |
+The libvirt driver is for a host that runs plain QEMU/KVM with no management
+stack above it. libvirt manages domains and nothing else: there is no node
+status, no backup catalogue and no cloud-init in it, so the agent reads the
+host's own `/proc` for the first, says so plainly about the second, and leaves
+seeding to the image.
+
+| | Proxmox VE | Incus / LXD | libvirt |
+|---|---|---|---|
+| Virtual machines and containers | ✅ QEMU and LXC | ✅ QEMU and LXC | QEMU/KVM only |
+| Reached over | `https` on the management port | the daemon's unix socket, or `https` | the daemon's unix socket, or `ssh` |
+| Authenticated by | API token or ticket | socket permissions, or a client certificate | socket permissions, or an SSH key |
+| Identifier of a machine | guest number, reused | instance name | domain name |
+| A Panel machine is marked with | a tag | the `user.photon.uuid` key | an element in `<metadata>` |
+| Cloud-init | native settings plus raw documents | documents the agent renders | ✗ build it into the image |
+| Snapshots, live snapshots | ✅ | ✅ | ✅ |
+| Backups | ✅ vzdump, and a Proxmox Backup Server | ✅ archives, no restore in place | ✗ no archive catalogue |
+| Migration, live migration | ✅ | ✅ cluster members | ✅ to a named host |
+| Console | VNC, SPICE, serial | SPICE, serial | VNC, SPICE, serial over a socket |
+| Templates to clone from | ✅ | not needed: an instance is copied directly | ✅ marked by the agent |
+| CPU model, per-interface firewall | ✅ | ✗ | CPU model only |
+| Moving one disk between storages | ✅ | ✗ whole instances only | ✗ |
+| Linking a guest that already exists | ✅ | ✅ | ✅ |
 
 ## Features
 
@@ -111,7 +117,7 @@ hypervisor, so its agent carries that driver and none of the others — see
 
 ```bash
 ARCH=$([ "$(uname -m)" = "x86_64" ] && echo amd64 || echo arm64)
-DRIVER=proxmox   # the hypervisor this node runs: proxmox or incus
+DRIVER=proxmox   # the hypervisor this node runs: proxmox, incus or libvirt
 sudo curl -fL -o /usr/local/bin/photon-agent \
   "https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/photon-agent_linux_${ARCH}_${DRIVER}"
 sudo chmod 0755 /usr/local/bin/photon-agent
@@ -139,6 +145,7 @@ a cargo feature of the same name:
 ```bash
 cargo build --release --no-default-features --features proxmox
 cargo build --release --no-default-features --features incus
+cargo build --release --no-default-features --features libvirt
 cargo build --release --features all-drivers     # every driver, for development
 ```
 
@@ -223,6 +230,27 @@ sudo photon-agent config set hypervisor.incus.endpoint 'https://incus-1.example.
 sudo photon-agent config set hypervisor.incus.fingerprint "$(incus info | awk '/[Ff]ingerprint/ {print $NF}')"
 # on the Incus host, once the agent has started and written its certificate:
 incus config trust add /var/lib/photon-agent/incus/client.crt
+```
+
+#### libvirt
+
+Also nothing to configure for the host's own daemon, for the same reason: the
+socket decides. The agent's user has to be in the group that may open it,
+which on Debian is `libvirt`.
+
+```bash
+sudo photon-agent config set hypervisor.driver libvirt
+sudo usermod -aG libvirt photon-agent
+# where new disks are made and what new interfaces plug into
+sudo photon-agent config set hypervisor.libvirt.pool default
+sudo photon-agent config set hypervisor.libvirt.network default
+```
+
+A daemon on another machine is named the way `virsh -c` names one, and
+authenticates over SSH with the key of the user the agent runs as:
+
+```bash
+sudo photon-agent config set hypervisor.libvirt.uri 'qemu+ssh://root@kvm-1.example.com/system'
 ```
 
 ### Node configuration
@@ -355,6 +383,10 @@ holds the node token and the hypervisor credentials.
 | `hypervisor.incus.client_certificate`, `client_key` | under `/var/lib/photon-agent/incus` | The certificate a remote daemon knows the agent by. Generated on first use; trust it with `incus config trust add`. |
 | `hypervisor.incus.ca_file`, `fingerprint` | empty | How the daemon's own certificate is checked. The fingerprint is what `incus info` prints. |
 | `hypervisor.incus.cluster_wide` | `false` | Manage every member of the cluster rather than only the local one. |
+| `hypervisor.libvirt.uri` | `qemu:///system` | libvirt's own connection string. `qemu+ssh://root@host/system` for a daemon on another machine. |
+| `hypervisor.libvirt.node` | host name | Name this node is known by. |
+| `hypervisor.libvirt.pool` | `default` | Storage pool a new disk is created in. |
+| `hypervisor.libvirt.network` | `default` | Network or bridge a new interface is attached to. |
 | `hypervisor.timeout`, `task_poll_interval`, `task_timeout` | `30`, `1000 ms`, `86400` | One API call, the poll interval of a running task, and how long a task may run before it is reported stuck. |
 | `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100; Incus names its instances and ignores this. |
 | `machines.storage`, `cloudinit_storage`, `bridge` | `local-lvm`, same, `vmbr0` | Defaults when a request names none. The Incus driver falls back to the `default` profile when the node has no storage pool or network by those names. |

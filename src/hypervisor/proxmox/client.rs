@@ -171,7 +171,7 @@ impl Client {
         let (stream, _) = tokio_tungstenite::client_async(request, Transport::Tls(Box::new(tls)))
             .await
             .map_err(|e| HypervisorError::Transport(format!("unable to open the console socket: {e}")))?;
-        Ok(stream)
+        Ok(ConsoleStream::websocket(stream))
     }
 
     /// Reads a resource.

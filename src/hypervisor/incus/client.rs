@@ -162,7 +162,7 @@ impl Client {
         let (stream, _) = tokio_tungstenite::client_async(request, transport)
             .await
             .map_err(|e| HypervisorError::Transport(format!("unable to open the console socket: {e}")))?;
-        Ok(stream)
+        Ok(ConsoleStream::websocket(stream))
     }
 
     /// The full path of a call, with the project every object is scoped to.

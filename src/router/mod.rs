@@ -357,6 +357,7 @@ mod tests {
         let mut cfg = config::Config::default();
         cfg.hypervisor.driver = match crate::hypervisor::DRIVERS.first() {
             Some(&"incus") => config::Driver::Incus,
+            Some(&"libvirt") => config::Driver::Libvirt,
             _ => config::Driver::Proxmox,
         };
         cfg.hypervisor.proxmox.token_id = "root@pam!photon".into();
