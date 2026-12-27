@@ -228,6 +228,19 @@ fn already_there(error: &HypervisorError, action: PowerAction) -> bool {
     }
 }
 
+/// A hardware address for an interface that must not reuse the one it was
+/// copied with.
+///
+/// Proxmox hands out addresses from its own `BC:24:11` block and has no
+/// endpoint that asks for one, so the agent draws the last three bytes from a
+/// random identifier — the same source Proxmox itself uses — and keeps the
+/// block, so an address the agent generated is indistinguishable from one the
+/// node did.
+fn fresh_address() -> MacAddress {
+    let random = uuid::Uuid::new_v4().into_bytes();
+    MacAddress([0xBC, 0x24, 0x11, random[0], random[1], random[2]])
+}
+
 /// Where a container's root filesystem belongs when a restore does not say.
 ///
 /// Proxmox falls back to a storage it calls `local` when a container is
@@ -655,17 +668,26 @@ impl Hypervisor for Driver {
                 description: req.spec.description.clone(),
             };
             let (id, task) = self.clone_machine(from, &opts).await?;
-            // The copy inherits the source's configuration; the requested
-            // specification is applied once the copy exists.
+            // The copy inherits the source's configuration, and the request
+            // only says what should differ from it: anything the request left
+            // at its default keeps what was copied.
             self.wait_for(&task).await?;
-            self.reconfigure(&id, &req.spec).await?;
+            let copied = self.get(&id).await?.spec;
+            self.reconfigure(&id, &req.spec.over(&copied)).await?;
             if req.start {
                 self.start(&id).await?;
             }
             return Ok((id, task));
         }
 
+        // An archive already holds a machine's whole configuration. Writing
+        // the request alongside it would let the fields it never named — a
+        // default core count, a default amount of memory — overwrite what was
+        // backed up, so nothing of it is sent here and it is folded onto the
+        // restored machine once the archive is unpacked.
+        let restoring = matches!(req.source, CreateSource::Restore { .. });
         let mut params = match req.kind {
+            _ if restoring => Params::new(),
             MachineKind::Qemu => {
                 let seed = (req.spec.cloud_init.is_some()).then(|| cfg.machines.cloudinit_storage.clone());
                 let mut params = qemu::spec_params(&req.spec, vmid, seed.as_deref());
@@ -679,14 +701,19 @@ impl Hypervisor for Driver {
             MachineKind::Container => lxc::spec_params(&req.spec, true),
         };
         params.push(p("vmid", vmid));
-        params.push(p("tags", self.tags_param(&req.uuid, &req.spec.tags)));
+        if !restoring {
+            params.push(p("tags", self.tags_param(&req.uuid, &req.spec.tags)));
+        }
 
         match &req.source {
             CreateSource::Restore { backup, storage } => {
-                // A container is restored through the same key it would be
-                // unpacked from, so whatever the spec named is replaced.
-                params.retain(|(k, _)| k != "ostemplate");
                 params.extend(restore_params(req.kind, backup));
+                // Two machines on one bridge cannot answer to the same
+                // hardware address. Proxmox gives a restored virtual machine
+                // fresh ones when asked; a container's are rewritten below.
+                if req.kind == MachineKind::Qemu {
+                    params.push(p("unique", 1));
+                }
                 match storage {
                     Some(s) => params.push(p("storage", s)),
                     None if req.kind == MachineKind::Container => {
@@ -708,6 +735,21 @@ impl Hypervisor for Driver {
         let t = task(&node, upid);
         tracing::info!(machine = %id, task = %t.id, "creating a machine");
 
+        if restoring {
+            self.wait_for(&t).await?;
+            let restored = self.get(&id).await?.spec;
+            let mut wanted = req.spec.over(&restored);
+            // An archive carries the tags of the machine it was taken from,
+            // its Panel identifier among them. The restored machine is not
+            // that machine and must not answer to its name.
+            wanted.tags = self.without_identifiers(&wanted.tags.join(";"), &req.uuid);
+            if req.kind == MachineKind::Container {
+                for nic in &mut wanted.networks {
+                    nic.mac = Some(fresh_address());
+                }
+            }
+            self.reconfigure(&id, &wanted).await?;
+        }
         if req.start {
             self.wait_for(&t).await?;
             self.start(&id).await?;

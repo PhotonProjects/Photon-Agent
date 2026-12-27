@@ -148,8 +148,61 @@ pub struct MachineSpec {
     pub tags: Vec<String>,
 }
 
+impl MachineSpec {
+    /// Folds this specification onto one a machine already has.
+    ///
+    /// A machine built from a clone or from an archive arrives configured.
+    /// The request that created it says what should be different about it,
+    /// and a field left at its default says nothing at all — so applying the
+    /// request whole would hand the copy a single core, no disks and no
+    /// interfaces, stripping the very hardware it was copied with. Here a
+    /// default keeps what the copy brought, and anything else replaces it.
+    ///
+    /// The cost of the rule is that a flag cannot be turned off and a list
+    /// cannot be emptied at creation time; an update does both, on a machine
+    /// whose configuration the Panel has actually read.
+    pub fn over(&self, base: &MachineSpec) -> MachineSpec {
+        let blank = MachineSpec::default();
+        let mut out = base.clone();
+        if !self.name.is_empty() {
+            out.name = self.name.clone();
+        }
+        if self.cpu != blank.cpu {
+            out.cpu = self.cpu.clone();
+        }
+        if self.memory != blank.memory {
+            out.memory = self.memory.clone();
+        }
+        if !self.disks.is_empty() {
+            out.disks = self.disks.clone();
+        }
+        if !self.networks.is_empty() {
+            out.networks = self.networks.clone();
+        }
+        if self.boot != blank.boot {
+            out.boot = self.boot.clone();
+        }
+        if self.os != blank.os {
+            out.os = self.os.clone();
+        }
+        if self.cloud_init.is_some() {
+            out.cloud_init = self.cloud_init.clone();
+        }
+        if self.description.is_some() {
+            out.description = self.description.clone();
+        }
+        if !self.tags.is_empty() {
+            out.tags = self.tags.clone();
+        }
+        out.guest_agent |= self.guest_agent;
+        out.start_on_boot |= self.start_on_boot;
+        out.protection |= self.protection;
+        out
+    }
+}
+
 /// Processor layout and tuning.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CpuSpec {
     pub cores: u32,
@@ -193,7 +246,7 @@ impl CpuSpec {
 }
 
 /// Memory, in mebibytes throughout.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySpec {
     pub size: u64,
@@ -442,7 +495,7 @@ pub enum Firmware {
     Uefi,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BootSpec {
     /// Devices tried in order, by slot name: `scsi0`, `net0`, `ide2`.
@@ -473,7 +526,7 @@ impl Default for BootSpec {
 }
 
 /// What the machine is meant to run, and what it was built from.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OsSpec {
     /// Hint the hypervisor uses to pick sensible devices: `l26`, `win11`...
@@ -836,6 +889,16 @@ impl PowerAction {
             PowerAction::Suspend => MachineState::Suspended,
         }
     }
+
+    /// Whether a machine in `state` has nothing left to do for this action.
+    ///
+    /// Asking a running machine to start is not a failure, however the
+    /// hypervisor words its refusal — the machine is where it was asked to
+    /// be. A reboot and a reset name no state: they are work to be done
+    /// whatever the machine is doing, so they are never satisfied in advance.
+    pub fn satisfied_by(self, state: MachineState) -> bool {
+        !matches!(self, PowerAction::Reboot | PowerAction::Reset) && state == self.target_state()
+    }
 }
 
 /// A hardware address.
@@ -918,6 +981,65 @@ impl<'de> Deserialize<'de> for MacAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_folded_onto_a_copy_only_changes_what_it_names() {
+        let mut copy = MachineSpec {
+            name: "template".into(),
+            cpu: CpuSpec { cores: 4, model: "x86-64-v2-AES".into(), ..CpuSpec::default() },
+            memory: MemorySpec { size: 8192, ..MemorySpec::default() },
+            disks: vec![DiskSpec { storage: "local-lvm".into(), size: 32 << 30, ..DiskSpec::default() }],
+            networks: vec![NicSpec::default()],
+            guest_agent: true,
+            tags: vec!["golden".into()],
+            ..MachineSpec::default()
+        };
+        copy.description = Some("the model everything is cloned from".into());
+
+        // A request naming only a name leaves the copy's hardware alone.
+        let named = MachineSpec { name: "web-01".into(), ..MachineSpec::default() };
+        let folded = named.over(&copy);
+        assert_eq!(folded.name, "web-01");
+        assert_eq!(folded.cpu.cores, 4);
+        assert_eq!(folded.memory.size, 8192);
+        assert_eq!(folded.disks.len(), 1);
+        assert_eq!(folded.networks.len(), 1);
+        assert!(folded.guest_agent);
+        assert_eq!(folded.tags, ["golden"]);
+        assert_eq!(folded.description.as_deref(), Some("the model everything is cloned from"));
+
+        // What it does name replaces what the copy had.
+        let changed = MachineSpec {
+            memory: MemorySpec { size: 2048, ..MemorySpec::default() },
+            tags: vec!["staging".into()],
+            ..MachineSpec::default()
+        };
+        let folded = changed.over(&copy);
+        assert_eq!(folded.memory.size, 2048);
+        assert_eq!(folded.cpu.cores, 4);
+        assert_eq!(folded.tags, ["staging"]);
+        assert_eq!(folded.name, "template");
+    }
+
+    #[test]
+    fn an_action_is_satisfied_only_by_the_state_it_names() {
+        use MachineState::*;
+        use PowerAction::*;
+        assert!(Start.satisfied_by(Running));
+        assert!(Resume.satisfied_by(Running));
+        assert!(Stop.satisfied_by(Stopped));
+        assert!(Shutdown.satisfied_by(Stopped));
+        assert!(Pause.satisfied_by(Paused));
+        assert!(Suspend.satisfied_by(Suspended));
+        // A machine on its way somewhere has not arrived.
+        assert!(!Start.satisfied_by(Starting));
+        assert!(!Stop.satisfied_by(Stopping));
+        assert!(!Start.satisfied_by(Stopped));
+        assert!(!Start.satisfied_by(Unknown));
+        // Restarting is work to be done whatever the machine is doing.
+        assert!(!Reboot.satisfied_by(Running));
+        assert!(!Reset.satisfied_by(Running));
+    }
 
     #[test]
     fn mac_parsing_accepts_the_usual_spellings() {

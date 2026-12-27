@@ -318,8 +318,19 @@ impl Manager {
         let _guard = self.guard(uuid).await;
         let id = self.resolve(uuid).await?;
         let timeout = Some(crate::config::get().machines.shutdown_timeout);
-        if let Some(task) = self.hypervisor.power(&id, action, timeout).await? {
-            self.hypervisor.wait_for_task(&task).await?;
+        if let Some(task) = self.hypervisor.power(&id, action, timeout).await?
+            && let Err(e) = self.hypervisor.wait_for_task(&task).await
+        {
+            // Some hypervisors accept a power action they cannot carry out and
+            // only fail the task: Proxmox answers a start on a running virtual
+            // machine with a task identifier, then fails it with "already
+            // running". The machine itself settles it — if it is already where
+            // it was asked to be, the caller got what it wanted.
+            let state = self.hypervisor.get(&id).await.map(|m| m.state).unwrap_or_default();
+            if !action.satisfied_by(state) {
+                return Err(e);
+            }
+            tracing::debug!(machine = %id, action = action.as_str(), "the machine was already where it was asked to be");
         }
         let machine = self.hypervisor.get(&id).await?;
         self.note_state(uuid, machine.state);
