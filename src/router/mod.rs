@@ -350,11 +350,18 @@ mod tests {
     /// The application over a driver nothing in these tests ever calls: what
     /// is being checked is which route a path reaches, not what the handler
     /// behind it would answer.
+    ///
+    /// Built over whichever driver this build carries, so the route table is
+    /// checked on a single-driver release exactly as it is on a full one.
     fn app() -> Router {
         let mut cfg = config::Config::default();
+        cfg.hypervisor.driver = match crate::hypervisor::DRIVERS.first() {
+            Some(&"incus") => config::Driver::Incus,
+            _ => config::Driver::Proxmox,
+        };
         cfg.hypervisor.proxmox.token_id = "root@pam!photon".into();
         cfg.hypervisor.proxmox.token_secret = "secret".into();
-        let hypervisor = Arc::new(crate::hypervisor::Backend::from_config(&cfg).expect("a driver with a token"));
+        let hypervisor = Arc::new(crate::hypervisor::Backend::from_config(&cfg).expect("a driver this build carries"));
         let root = tempfile::tempdir().expect("a temporary directory");
         let network = Arc::new(crate::network::Network::new(&cfg.network, root.path()).expect("empty bookkeeping"));
         let manager = Arc::new(Manager::new(hypervisor, network, None));

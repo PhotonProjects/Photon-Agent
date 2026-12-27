@@ -34,12 +34,18 @@
 //! convenience method at a time.
 
 pub mod error;
+#[cfg(feature = "incus")]
+pub mod incus;
 #[cfg(feature = "proxmox")]
 pub mod proxmox;
+pub mod tls;
 pub mod types;
 
-#[cfg(not(any(feature = "proxmox")))]
-compile_error!("photon-agent needs at least one hypervisor driver: build with --features proxmox (or all-drivers)");
+#[cfg(not(any(feature = "proxmox", feature = "incus")))]
+compile_error!(
+    "photon-agent needs at least one hypervisor driver: build with --features proxmox, --features incus, or \
+     --features all-drivers"
+);
 
 /// The drivers this build carries, in the order they are offered.
 ///
@@ -49,6 +55,8 @@ compile_error!("photon-agent needs at least one hypervisor driver: build with --
 pub const DRIVERS: &[&str] = &[
     #[cfg(feature = "proxmox")]
     "proxmox",
+    #[cfg(feature = "incus")]
+    "incus",
 ];
 
 pub use error::{HypervisorError, Result};
@@ -76,6 +84,10 @@ pub struct Capabilities {
     /// Captures the memory of a running guest in a snapshot.
     pub live_snapshots: bool,
     pub backups: bool,
+    /// Puts an archive back onto the machine it was taken from. Not every
+    /// hypervisor that takes backups can: Incus restores one by importing its
+    /// tarball as a new instance, which is a creation, not a restore.
+    pub restore: bool,
     /// Backs up to a deduplicating backup server with verification.
     pub backup_server: bool,
     pub migration: bool,
@@ -377,6 +389,8 @@ pub trait Hypervisor: Send + Sync + 'static {
 pub enum Backend {
     #[cfg(feature = "proxmox")]
     Proxmox(proxmox::Driver),
+    #[cfg(feature = "incus")]
+    Incus(incus::Driver),
 }
 
 /// The refusal a configuration earns when it names a driver this build does
@@ -404,6 +418,10 @@ impl Backend {
             config::Driver::Proxmox => Ok(Backend::Proxmox(proxmox::Driver::new(cfg)?)),
             #[cfg(not(feature = "proxmox"))]
             config::Driver::Proxmox => Err(not_in_this_build(config::Driver::Proxmox)),
+            #[cfg(feature = "incus")]
+            config::Driver::Incus => Ok(Backend::Incus(incus::Driver::new(cfg)?)),
+            #[cfg(not(feature = "incus"))]
+            config::Driver::Incus => Err(not_in_this_build(config::Driver::Incus)),
         }
     }
 
@@ -450,6 +468,8 @@ macro_rules! dispatch {
                     match self {
                         #[cfg(feature = "proxmox")]
                         Backend::Proxmox(d) => d.$name($($arg),*).await,
+                        #[cfg(feature = "incus")]
+                        Backend::Incus(d) => d.$name($($arg),*).await,
                     }
                 }
             )*
@@ -462,6 +482,8 @@ impl Backend {
         match self {
             #[cfg(feature = "proxmox")]
             Backend::Proxmox(d) => d.driver_name(),
+            #[cfg(feature = "incus")]
+            Backend::Incus(d) => d.driver_name(),
         }
     }
 
@@ -469,6 +491,8 @@ impl Backend {
         match self {
             #[cfg(feature = "proxmox")]
             Backend::Proxmox(d) => d.capabilities(),
+            #[cfg(feature = "incus")]
+            Backend::Incus(d) => d.capabilities(),
         }
     }
 
@@ -476,6 +500,8 @@ impl Backend {
         match self {
             #[cfg(feature = "proxmox")]
             Backend::Proxmox(d) => d.local_node(),
+            #[cfg(feature = "incus")]
+            Backend::Incus(d) => d.local_node(),
         }
     }
 }

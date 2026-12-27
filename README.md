@@ -5,10 +5,10 @@
 <br>
 
 Photon Agent is the hypervisor control plane of **Photon Panel**. It is
-installed next to a hypervisor — Proxmox VE today — and gives the Panel one
-API to create, configure, power, snapshot, back up and watch virtual machines
-and containers, with a console and a DHCP server for the addresses it hands
-out.
+installed next to a hypervisor — Proxmox VE or Incus today — and gives the
+Panel one API to create, configure, power, snapshot, back up and watch
+virtual machines and containers, with a console and a DHCP server for the
+addresses it hands out.
 
 It is written in **Rust** (tokio, axum, rustls). The agent is meant to be
 unnoticeable on a node whose memory and CPU belong to the guests: a single
@@ -20,6 +20,7 @@ a variant in the `driver` setting, not a rewrite.
 
 ## Contents
 
+- [Supported hypervisors](#supported-hypervisors)
 - [Features](#features)
 - [Installation](#installation)
 - [Command line](#command-line)
@@ -31,7 +32,35 @@ a variant in the `driver` setting, not a rewrite.
 - [Development and tests](#development-and-tests)
 - [Releases](#releases)
 
+## Supported hypervisors
+
+A build carries one driver — see [One driver per build](#one-driver-per-build)
+— and reports what it can do, so the Panel greys out what the node will never
+accept instead of offering a button that always fails.
+
+| | Proxmox VE | Incus / LXD |
+|---|---|---|
+| Virtual machines and containers | ✅ QEMU and LXC | ✅ QEMU and LXC |
+| Reached over | `https` on the management port | the daemon's unix socket, or `https` |
+| Authenticated by | API token or ticket | socket permissions, or a client certificate |
+| Identifier of a machine | guest number, reused | instance name |
+| A Panel machine is marked with | a tag | the `user.photon.uuid` key |
+| Cloud-init | native settings plus raw documents | documents the agent renders |
+| Snapshots, live snapshots | ✅ | ✅ |
+| Backups | ✅ vzdump, and a Proxmox Backup Server | ✅ archives, no restore in place |
+| Migration, live migration | ✅ | ✅ cluster members |
+| Console | VNC, SPICE, serial | SPICE, serial |
+| Templates to clone from | ✅ | not needed: an instance is copied directly |
+| CPU model, per-interface firewall | ✅ | ✗ |
+| Moving one disk between storages | ✅ | ✗ whole instances only |
+| Linking a guest that already exists | ✅ | ✅ |
+
 ## Features
+
+The details below are what the Proxmox driver does, since it is the one
+most of these were built against; [Supported
+hypervisors](#supported-hypervisors) says where Incus differs, and the agent
+reports the difference to the Panel itself.
 
 | Area | Details |
 |---|---|
@@ -57,13 +86,18 @@ a variant in the `driver` setting, not a rewrite.
 
 ### Requirements
 
-- A Proxmox VE 7 or 8 node. The agent is installed **on the node**, next to
-  the API it drives.
+- A Proxmox VE 7, 8 or 9 node, or a host running Incus 6 (or LXD 5). The
+  agent is installed **on the node**, next to the API it drives.
 - Linux x86_64 or aarch64 with glibc 2.28 or newer, which every Proxmox
   release still supported satisfies. Alpine (musl) is not covered by the
   release binaries.
-- Root, or a user that may read `/etc/pve/pve-root-ca.pem` and write the
-  snippet storage when raw cloud-init documents are used.
+- On Proxmox: root, or a user that may read `/etc/pve/pve-root-ca.pem` and
+  write the snippet storage when raw cloud-init documents are used.
+- On Incus: a user that may open `/var/lib/incus/unix.socket` — root, or a
+  member of the `incus-admin` group. A daemon on another host instead needs
+  `core.https_address` set and the agent's certificate trusted once with
+  `incus config trust add`; the agent generates that certificate itself and
+  prints its fingerprint on first start.
 - `ca-certificates`, for HTTPS to the Panel and to Let's Encrypt.
 - Port 8090/tcp open (see [Firewall](#firewall)), and 67/udp when the DHCP
   server is enabled.
@@ -77,7 +111,7 @@ hypervisor, so its agent carries that driver and none of the others — see
 
 ```bash
 ARCH=$([ "$(uname -m)" = "x86_64" ] && echo amd64 || echo arm64)
-DRIVER=proxmox   # the hypervisor this node runs
+DRIVER=proxmox   # the hypervisor this node runs: proxmox or incus
 sudo curl -fL -o /usr/local/bin/photon-agent \
   "https://github.com/PhotonProjects/Photon-Agent/releases/latest/download/photon-agent_linux_${ARCH}_${DRIVER}"
 sudo chmod 0755 /usr/local/bin/photon-agent
@@ -104,6 +138,7 @@ a cargo feature of the same name:
 
 ```bash
 cargo build --release --no-default-features --features proxmox
+cargo build --release --no-default-features --features incus
 cargo build --release --features all-drivers     # every driver, for development
 ```
 
@@ -138,6 +173,8 @@ glibc 2.28 instead (see [Releases](#releases)).
 
 ### Hypervisor credentials
 
+#### Proxmox VE
+
 Give the agent an API token rather than a password: a token cannot open a web
 session and its privileges can be narrowed per path. On the node:
 
@@ -163,6 +200,30 @@ no public root store knows. The agent checks, in this order, the
 `/etc/pve/pve-root-ca.pem` is there on every node, so the default needs no
 configuration — then the system root store. `insecure` turns all of it off and
 is only meant for a throwaway lab.
+
+#### Incus
+
+There is nothing to configure for a daemon on the same host: the socket's own
+permissions decide who may speak to it, so the agent only has to be allowed
+to open it.
+
+```bash
+sudo photon-agent config set hypervisor.driver incus
+# optional: keep the Panel's instances in a project of their own
+incus project create panel
+sudo photon-agent config set hypervisor.incus.project panel
+```
+
+A daemon on another machine authenticates its clients by certificate and
+nothing else. The agent generates one on first start and writes its
+fingerprint to the log; trust it once:
+
+```bash
+sudo photon-agent config set hypervisor.incus.endpoint 'https://incus-1.example.com:8443'
+sudo photon-agent config set hypervisor.incus.fingerprint "$(incus info | awk '/[Ff]ingerprint/ {print $NF}')"
+# on the Incus host, once the agent has started and written its certificate:
+incus config trust add /var/lib/photon-agent/incus/client.crt
+```
 
 ### Node configuration
 
@@ -279,7 +340,7 @@ holds the node token and the hypervisor credentials.
 | `system.log_directory` | `/var/log/photon-agent` | |
 | `system.sync_interval` | `60` | Seconds between two reconciliations with the hypervisor. |
 | `system.stats_interval` | `5` | Seconds between two metric collections. |
-| `hypervisor.driver` | `proxmox` | Which hypervisor to drive. |
+| `hypervisor.driver` | `proxmox` | Which hypervisor to drive: `proxmox` or `incus`. Only the block of that driver is read and validated. |
 | `hypervisor.proxmox.endpoint` | `https://127.0.0.1:8006` | The API already listening on the node. |
 | `hypervisor.proxmox.node` | host name | Name of this node as the cluster knows it. |
 | `hypervisor.proxmox.token_id`, `token_secret` | empty | API token, `user@realm!tokenid`. |
@@ -287,10 +348,17 @@ holds the node token and the hypervisor credentials.
 | `hypervisor.proxmox.ca_file` | `/etc/pve/pve-root-ca.pem` | Bundle the API certificate must chain to. |
 | `hypervisor.proxmox.fingerprint` | empty | SHA-256 of the API certificate, checked instead of any chain. |
 | `hypervisor.proxmox.cluster_wide` | `false` | Manage every node of the cluster rather than only the local one. |
+| `hypervisor.incus.socket` | `/var/lib/incus/unix.socket` | The local daemon. Used unless an endpoint is set, and needs no credentials of any kind. |
+| `hypervisor.incus.endpoint` | empty | `https://host:8443` of a daemon on another machine. |
+| `hypervisor.incus.project` | `default` | The project the agent works in. It never sees outside it, which is how a Panel shares a daemon with its host. |
+| `hypervisor.incus.node` | host name | Cluster member this agent is attached to. |
+| `hypervisor.incus.client_certificate`, `client_key` | under `/var/lib/photon-agent/incus` | The certificate a remote daemon knows the agent by. Generated on first use; trust it with `incus config trust add`. |
+| `hypervisor.incus.ca_file`, `fingerprint` | empty | How the daemon's own certificate is checked. The fingerprint is what `incus info` prints. |
+| `hypervisor.incus.cluster_wide` | `false` | Manage every member of the cluster rather than only the local one. |
 | `hypervisor.timeout`, `task_poll_interval`, `task_timeout` | `30`, `1000 ms`, `86400` | One API call, the poll interval of a running task, and how long a task may run before it is reported stuck. |
-| `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100. |
-| `machines.storage`, `cloudinit_storage`, `bridge` | `local-lvm`, same, `vmbr0` | Defaults when a request names none. |
-| `machines.tag_prefix` | `photon` | Prefix of the tag that ties a machine to its Panel identifier. |
+| `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100; Incus names its instances and ignores this. |
+| `machines.storage`, `cloudinit_storage`, `bridge` | `local-lvm`, same, `vmbr0` | Defaults when a request names none. The Incus driver falls back to the `default` profile when the node has no storage pool or network by those names. |
+| `machines.tag_prefix` | `photon` | Prefix of the tag that ties a machine to its Panel identifier. Incus has no tags and uses the `user.photon.uuid` key instead. |
 | `machines.max_console_connections` | `4` | Console websockets open at once per machine. |
 | `machines.shutdown_timeout` | `180` | Seconds a graceful shutdown is given. |
 | `backups.storage`, `mode`, `compression` | `local`, `snapshot`, `zstd` | Defaults of a backup job. A PBS is a storage of type `pbs` here. |

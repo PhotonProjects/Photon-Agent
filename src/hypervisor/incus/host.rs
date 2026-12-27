@@ -1,0 +1,171 @@
+//! What the host itself is doing, read from the host itself.
+//!
+//! Incus reports what a machine is made of — `GET /1.0/resources` gives its
+//! processors and its memory — but not how busy it is. Proxmox answers that
+//! question in its API because its API *is* the node's management plane;
+//! Incus is a container manager and has no such endpoint.
+//!
+//! The agent is installed on the node, so the answer is a file read away.
+//! Everything here is `/proc`, sampled between two calls where a rate is
+//! needed, and every function degrades to zero rather than failing: a node
+//! status missing its load average is still worth answering.
+
+use crate::hypervisor::incus::model::InstanceState;
+
+/// One reading of the host's processor counters.
+#[derive(Debug, Clone, Copy)]
+pub struct Sample {
+    /// Jiffies spent doing anything at all.
+    total: u64,
+    /// Of those, jiffies spent doing nothing.
+    idle: u64,
+}
+
+/// The host's name, which is what a standalone Incus daemon calls its node.
+pub fn name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|h| h.trim().split('.').next().unwrap_or("").to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "localhost".into())
+}
+
+/// Seconds since the host booted.
+pub fn uptime() -> u64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64
+}
+
+/// Seconds since an instance started.
+///
+/// Incus records the moment rather than the duration, and writes the zero
+/// date for an instance that is not running.
+pub fn uptime_of(state: &InstanceState) -> u64 {
+    let started = super::model::timestamp(&state.start_time);
+    if started <= 0 {
+        return 0;
+    }
+    let now = chrono::Utc::now().timestamp();
+    (now - started).max(0) as u64
+}
+
+/// The three load averages.
+pub fn load() -> [f64; 3] {
+    let Ok(text) = std::fs::read_to_string("/proc/loadavg") else { return [0.0; 3] };
+    let mut values = text.split_whitespace().filter_map(|v| v.parse().ok());
+    [values.next().unwrap_or(0.0), values.next().unwrap_or(0.0), values.next().unwrap_or(0.0)]
+}
+
+/// Swap in use and swap in total, in bytes.
+pub fn swap() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return (0, 0) };
+    let read = |key: &str| -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+            // `/proc/meminfo` counts in kibibytes.
+            * 1024
+    };
+    let total = read("SwapTotal:");
+    (total.saturating_sub(read("SwapFree:")), total)
+}
+
+/// Bytes used and bytes in total on the root filesystem.
+///
+/// The node's own disk, not the pools its instances live on — those are
+/// reported per storage.
+#[cfg(unix)]
+pub fn root_filesystem() -> (u64, u64) {
+    let Ok(stat) = rustix::fs::statvfs("/") else { return (0, 0) };
+    let block = stat.f_frsize;
+    let total = stat.f_blocks.saturating_mul(block);
+    // `f_bavail` is what an unprivileged process may still use, which is the
+    // number a reader of a dashboard means by "free".
+    let free = stat.f_bavail.saturating_mul(block);
+    (total.saturating_sub(free), total)
+}
+
+#[cfg(not(unix))]
+pub fn root_filesystem() -> (u64, u64) {
+    (0, 0)
+}
+
+/// The fraction of the host's processors in use since the last reading, and
+/// the reading to compare the next one against.
+///
+/// The first call of the agent's life has nothing to compare against and
+/// answers zero rather than inventing a number out of a counter that has been
+/// climbing since the host booted.
+pub fn cpu_usage(previous: Option<Sample>) -> (f64, Option<Sample>) {
+    let Some(current) = sample() else { return (0.0, previous) };
+    let Some(previous) = previous else { return (0.0, Some(current)) };
+
+    let elapsed = current.total.saturating_sub(previous.total);
+    let idle = current.idle.saturating_sub(previous.idle);
+    let fraction = if elapsed > 0 { 1.0 - (idle as f64 / elapsed as f64) } else { 0.0 };
+    (fraction.clamp(0.0, 1.0), Some(current))
+}
+
+/// Reads the host's processor counters.
+fn sample() -> Option<Sample> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().find(|l| l.starts_with("cpu "))?;
+    parse_cpu_line(line).map(|(total, idle)| Sample { total, idle })
+}
+
+/// Splits the `cpu` line of `/proc/stat` into everything and the idle part of
+/// it.
+///
+/// The fields are, in order: user, nice, system, idle, iowait, irq, softirq,
+/// steal, guest, guest_nice. Waiting on a disk counts as idle, because a
+/// processor that is waiting is one an instance could be using.
+fn parse_cpu_line(line: &str) -> Option<(u64, u64)> {
+    let fields: Vec<u64> = line.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
+    if fields.len() < 5 {
+        return None;
+    }
+    let total: u64 = fields.iter().sum();
+    Some((total, fields[3] + fields[4]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_processor_line_is_split_into_work_and_waiting() {
+        // What a real /proc/stat looks like.
+        let line = "cpu  115248 1234 45678 9876543 5432 0 2345 0 0 0";
+        let (total, idle) = parse_cpu_line(line).expect("ten fields are enough");
+        assert_eq!(idle, 9_876_543 + 5_432, "waiting on a disk is a processor an instance could use");
+        assert_eq!(total, 115_248 + 1_234 + 45_678 + 9_876_543 + 5_432 + 2_345);
+        assert!(parse_cpu_line("cpu 1 2").is_none(), "a line that short is not one of these");
+    }
+
+    #[test]
+    fn the_first_reading_invents_nothing() {
+        let (fraction, sample) = cpu_usage(None);
+        assert_eq!(fraction, 0.0, "a counter climbing since boot says nothing about now");
+        // On a host with no /proc there is nothing to keep either.
+        assert_eq!(sample.is_some(), std::path::Path::new("/proc/stat").exists());
+    }
+
+    #[test]
+    fn two_readings_make_a_fraction() {
+        let before = Sample { total: 1000, idle: 800 };
+        let after = Sample { total: 2000, idle: 1600 };
+        // 1000 jiffies passed, 800 of them idle.
+        let elapsed = after.total - before.total;
+        let idle = after.idle - before.idle;
+        assert_eq!(1.0 - (idle as f64 / elapsed as f64), 0.19999999999999996);
+    }
+
+    #[test]
+    fn an_instance_that_never_started_has_no_uptime() {
+        let stopped = InstanceState { start_time: Some("0001-01-01T00:00:00Z".into()), ..Default::default() };
+        assert_eq!(uptime_of(&stopped), 0);
+        assert_eq!(uptime_of(&InstanceState::default()), 0);
+    }
+}

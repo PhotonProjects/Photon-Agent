@@ -883,12 +883,73 @@ pub struct ConsoleEndpoint {
     pub password: Option<String>,
 }
 
+/// A byte stream to a hypervisor, however that hypervisor listens.
+///
+/// Three, because they differ: Proxmox serves its API and its console sockets
+/// over TLS on the management port, and Incus over the local unix socket of
+/// its daemon, which needs no certificate at all because the file's
+/// permissions already say who may speak to it. Everything above a driver only
+/// pumps bytes, so the difference stops here.
+pub enum Transport {
+    Plain(tokio::net::TcpStream),
+    /// Boxed because a TLS session is far larger than the other variants, and
+    /// an enum is as big as its widest arm.
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+macro_rules! transport {
+    ($self:ident, $stream:ident => $call:expr) => {
+        match $self.get_mut() {
+            Transport::Plain($stream) => $call,
+            Transport::Tls($stream) => $call,
+            #[cfg(unix)]
+            Transport::Unix($stream) => $call,
+        }
+    };
+}
+
+impl tokio::io::AsyncRead for Transport {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        transport!(self, s => std::pin::Pin::new(s).poll_read(cx, buf))
+    }
+}
+
+impl tokio::io::AsyncWrite for Transport {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        transport!(self, s => std::pin::Pin::new(s).poll_write(cx, buf))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        transport!(self, s => std::pin::Pin::new(s).poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        transport!(self, s => std::pin::Pin::new(s).poll_shutdown(cx))
+    }
+}
+
 /// A console session, once it has been opened.
 ///
 /// A websocket because that is what every hypervisor worth proxying offers
 /// and what a browser can consume unchanged; the agent is a pump between the
 /// two, not a protocol translator.
-pub type ConsoleStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub type ConsoleStream = tokio_tungstenite::WebSocketStream<Transport>;
 
 /// A long running operation the hypervisor accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

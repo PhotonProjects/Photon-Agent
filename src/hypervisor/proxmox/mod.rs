@@ -275,14 +275,6 @@ fn already_there(error: &HypervisorError, action: PowerAction) -> bool {
     }
 }
 
-/// A hardware address for an interface that must not reuse the one it was
-/// copied with.
-///
-/// Proxmox hands out addresses from its own `BC:24:11` block and has no
-/// endpoint that asks for one, so the agent draws the last three bytes from a
-/// random identifier — the same source Proxmox itself uses — and keeps the
-/// block, so an address the agent generated is indistinguishable from one the
-/// node did.
 /// A machine identifier as a Proxmox guest number.
 ///
 /// Proxmox addresses every guest by a number between 100 and 999999999, so a
@@ -298,6 +290,14 @@ fn vmid(id: &MachineId) -> Result<u32> {
     number(&id.id)
 }
 
+/// A hardware address for an interface that must not reuse the one it was
+/// copied with.
+///
+/// Proxmox hands out addresses from its own `BC:24:11` block and has no
+/// endpoint that asks for one, so the agent draws the last three bytes from a
+/// random identifier — the same source Proxmox itself uses — and keeps the
+/// block, so an address the agent generated is indistinguishable from one the
+/// node did.
 fn fresh_address() -> MacAddress {
     let random = uuid::Uuid::new_v4().into_bytes();
     MacAddress([0xBC, 0x24, 0x11, random[0], random[1], random[2]])
@@ -458,6 +458,7 @@ impl Hypervisor for Driver {
             snapshots: true,
             live_snapshots: true,
             backups: true,
+            restore: true,
             backup_server: true,
             migration: true,
             live_migration: true,

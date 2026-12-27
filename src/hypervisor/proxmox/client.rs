@@ -19,14 +19,14 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::ProxmoxConfiguration;
 use crate::hypervisor::error::{HypervisorError, Result};
-use crate::hypervisor::types::ConsoleStream;
+use crate::hypervisor::types::{ConsoleStream, Transport};
 
 /// Parameters of one API call.
 ///
@@ -157,8 +157,18 @@ impl Client {
         // Proxmox speaks the `binary` subprotocol on its console sockets.
         headers.insert("Sec-WebSocket-Protocol", "binary".parse().expect("a static header value"));
 
-        let connector = tokio_tungstenite::Connector::Rustls(Arc::clone(&self.tls));
-        let (stream, _) = tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
+        // The connection is made by hand rather than with `connect_async`,
+        // because [`Transport`] has to be able to carry a unix socket
+        // for the drivers that serve their console over one.
+        let host =
+            request.uri().host().ok_or_else(|| HypervisorError::Invalid("the console address has no host".into()))?;
+        // An IPv6 literal arrives inside brackets; a server name is bare.
+        let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        let port = request.uri().port_u16().unwrap_or(443);
+        let tls = crate::hypervisor::tls::connect(Arc::clone(&self.tls), &host, port)
+            .await
+            .map_err(|e| HypervisorError::Transport(format!("unable to reach the console socket: {e}")))?;
+        let (stream, _) = tokio_tungstenite::client_async(request, Transport::Tls(Box::new(tls)))
             .await
             .map_err(|e| HypervisorError::Transport(format!("unable to open the console socket: {e}")))?;
         Ok(stream)
@@ -362,198 +372,18 @@ fn body_error(body: &str) -> (String, String) {
 
 /// Builds the TLS configuration described by [`ProxmoxConfiguration`].
 ///
-/// `ring` is deprecated upstream for lacking post-quantum key exchanges. That
-/// does not matter for a connection to loopback or to a peer on the same
-/// management network, and it keeps the binary small and free of a C
-/// toolchain at build time, as in Photon Daemon.
-#[allow(deprecated)]
+/// A Proxmox node authenticates the agent with a token or a ticket, never
+/// with a client certificate, so no identity is presented.
 fn tls_config(cfg: &ProxmoxConfiguration) -> anyhow::Result<rustls::ClientConfig> {
-    use rustls_pki_types::pem::PemObject as _;
-
-    crate::utils::init_crypto();
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .context("unable to select TLS protocol versions")?;
-
-    if cfg.insecure {
-        tracing::warn!(
-            "hypervisor.proxmox.insecure is set: the API certificate is not checked at all, which leaves the \
-             connection open to interception"
-        );
-        return Ok(builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier::AcceptAny::new(provider)))
-            .with_no_client_auth());
-    }
-
-    if !cfg.fingerprint.is_empty() {
-        let mut expected = [0u8; 32];
-        hex::decode_to_slice(&cfg.fingerprint, &mut expected)
-            .context("hypervisor.proxmox.fingerprint is not a 32 byte hexadecimal digest")?;
-        tracing::debug!("pinning the hypervisor API certificate to its fingerprint");
-        return Ok(builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier::Pinned::new(expected, provider)))
-            .with_no_client_auth());
-    }
-
-    let mut roots = rustls::RootCertStore::empty();
-    let ca = std::path::Path::new(&cfg.ca_file);
-    if !cfg.ca_file.is_empty() && ca.exists() {
-        let mut added = 0usize;
-        for cert in rustls_pki_types::CertificateDer::pem_file_iter(ca)
-            .with_context(|| format!("unable to read the hypervisor CA bundle {}", ca.display()))?
-        {
-            let cert = cert.with_context(|| format!("unable to parse the hypervisor CA bundle {}", ca.display()))?;
-            roots.add(cert).context("unable to trust a certificate of the hypervisor CA bundle")?;
-            added += 1;
-        }
-        if added == 0 {
-            bail!("the hypervisor CA bundle {} holds no certificate", ca.display());
-        }
-        tracing::debug!(path = %ca.display(), certificates = added, "trusting the hypervisor CA bundle");
-    } else {
-        // No cluster CA to be found: fall back to the system store, which is
-        // right for a node given a publicly issued certificate.
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = roots.add(cert);
-        }
-        if roots.is_empty() {
-            bail!(
-                "no certificate authority is available to check the hypervisor API: {} does not exist and the \
-                 system trust store is empty. Set hypervisor.proxmox.ca_file or hypervisor.proxmox.fingerprint.",
-                ca.display()
-            );
-        }
-    }
-    Ok(builder.with_root_certificates(roots).with_no_client_auth())
-}
-
-/// Certificate verifiers for the two cases a public root store cannot cover.
-mod verifier {
-    use std::sync::Arc;
-
-    use rustls::DigitallySignedStruct;
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-    use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-    use sha2::{Digest, Sha256};
-
-    /// Accepts a certificate only when its SHA-256 digest matches.
-    ///
-    /// This is what the Proxmox interface shows when joining a cluster. It is
-    /// stronger than a chain check for a node whose certificate is self
-    /// signed: the digest cannot be forged by anyone who merely controls a
-    /// certificate authority.
-    #[derive(Debug)]
-    pub struct Pinned {
-        expected: [u8; 32],
-        provider: Arc<CryptoProvider>,
-    }
-
-    impl Pinned {
-        pub fn new(expected: [u8; 32], provider: Arc<CryptoProvider>) -> Self {
-            Self { expected, provider }
-        }
-    }
-
-    impl ServerCertVerifier for Pinned {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            let digest = Sha256::digest(end_entity.as_ref());
-            // Constant time: the digest is public, but there is no reason to
-            // leak where a mismatch starts either.
-            let same = digest.iter().zip(self.expected.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-            if same {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(rustls::Error::General(format!(
-                    "the hypervisor API certificate does not match the pinned fingerprint (got {})",
-                    hex::encode(digest)
-                )))
-            }
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.provider.signature_verification_algorithms.supported_schemes()
-        }
-    }
-
-    /// Accepts anything. Only reachable through `hypervisor.proxmox.insecure`,
-    /// which logs a warning on every start.
-    #[derive(Debug)]
-    pub struct AcceptAny {
-        provider: Arc<CryptoProvider>,
-    }
-
-    impl AcceptAny {
-        pub fn new(provider: Arc<CryptoProvider>) -> Self {
-            Self { provider }
-        }
-    }
-
-    impl ServerCertVerifier for AcceptAny {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.provider.signature_verification_algorithms.supported_schemes()
-        }
-    }
+    crate::hypervisor::tls::client_config(
+        &crate::hypervisor::tls::Trust {
+            insecure: cfg.insecure,
+            fingerprint: &cfg.fingerprint,
+            ca_file: &cfg.ca_file,
+            settings: "hypervisor.proxmox",
+        },
+        None,
+    )
 }
 
 #[cfg(test)]

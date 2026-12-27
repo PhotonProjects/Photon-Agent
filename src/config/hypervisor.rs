@@ -38,12 +38,15 @@ pub enum Driver {
     /// Proxmox VE, through its `/api2/json` API.
     #[default]
     Proxmox,
+    /// Incus, and the LXD it was forked from, through their `/1.0` API.
+    Incus,
 }
 
 impl Driver {
     pub fn as_str(self) -> &'static str {
         match self {
             Driver::Proxmox => "proxmox",
+            Driver::Incus => "incus",
         }
     }
 }
@@ -59,6 +62,7 @@ impl std::fmt::Display for Driver {
 pub struct HypervisorConfiguration {
     pub driver: Driver,
     pub proxmox: ProxmoxConfiguration,
+    pub incus: IncusConfiguration,
     /// Seconds a single API call may take before it is given up on. Long
     /// running work (a backup, a clone) is not bounded by this: the API answers
     /// at once with a task identifier that the agent then polls.
@@ -75,6 +79,7 @@ impl Default for HypervisorConfiguration {
         Self {
             driver: Driver::Proxmox,
             proxmox: ProxmoxConfiguration::default(),
+            incus: IncusConfiguration::default(),
             timeout: 30,
             task_poll_interval: 1_000,
             task_timeout: 86_400,
@@ -127,6 +132,73 @@ impl Default for ProxmoxConfiguration {
     }
 }
 
+/// Incus API access (`hypervisor.incus`).
+///
+/// The defaults describe the usual installation: an Incus daemon on this very
+/// host, reached over its unix socket. That path needs no certificate, no
+/// token and no password — the socket's own permissions decide who may speak
+/// to it, which is why the agent's service unit is what grants it access.
+///
+/// `endpoint` is for the other case, a daemon on another machine with
+/// `core.https_address` set. Incus authenticates a remote client by its
+/// certificate and nothing else, so the agent presents one of its own,
+/// generating it on first use if the files are not there. Its fingerprint then
+/// has to be trusted once with `incus config trust add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IncusConfiguration {
+    /// Unix socket of the local daemon. Used unless `endpoint` is set.
+    pub socket: String,
+    /// `https://host:8443` of a remote daemon. Empty means the local socket.
+    pub endpoint: String,
+    /// Incus project the agent works in. Everything it creates, lists and
+    /// counts stays inside it, which is how one daemon can be shared between a
+    /// Panel and its host's own instances.
+    pub project: String,
+    /// Cluster member this agent is attached to. Read from the daemon when
+    /// empty.
+    pub node: String,
+    /// PEM certificate the agent presents to a remote daemon. Generated on
+    /// first use when the file does not exist.
+    pub client_certificate: String,
+    pub client_key: String,
+    /// PEM bundle the daemon's certificate must chain to.
+    pub ca_file: String,
+    /// SHA-256 fingerprint of the daemon's certificate, which is what
+    /// `incus info` prints. Checked instead of any chain when set.
+    pub fingerprint: String,
+    /// Accepts any daemon certificate. Never use outside a lab.
+    pub insecure: bool,
+    /// Manages instances on every member of the cluster rather than only the
+    /// local one.
+    pub cluster_wide: bool,
+}
+
+impl Default for IncusConfiguration {
+    fn default() -> Self {
+        Self {
+            socket: "/var/lib/incus/unix.socket".into(),
+            endpoint: String::new(),
+            project: "default".into(),
+            node: String::new(),
+            client_certificate: "/var/lib/photon-agent/incus/client.crt".into(),
+            client_key: "/var/lib/photon-agent/incus/client.key".into(),
+            ca_file: String::new(),
+            fingerprint: String::new(),
+            insecure: false,
+            cluster_wide: false,
+        }
+    }
+}
+
+impl IncusConfiguration {
+    /// Whether the agent talks to the daemon over its local unix socket,
+    /// which is the case whenever no remote endpoint is named.
+    pub fn is_local(&self) -> bool {
+        self.endpoint.is_empty()
+    }
+}
+
 impl HypervisorConfiguration {
     pub fn normalise(&mut self) {
         let p = &mut self.proxmox;
@@ -136,26 +208,27 @@ impl HypervisorConfiguration {
         p.username = p.username.trim().to_string();
         // Accept the colon separated form the Proxmox interface displays.
         p.fingerprint = p.fingerprint.trim().replace([':', ' '], "").to_ascii_lowercase();
+
+        let i = &mut self.incus;
+        i.endpoint = i.endpoint.trim().trim_end_matches('/').to_string();
+        i.socket = i.socket.trim().to_string();
+        i.node = i.node.trim().to_string();
+        i.project = i.project.trim().to_string();
+        if i.project.is_empty() {
+            i.project = "default".into();
+        }
+        i.fingerprint = i.fingerprint.trim().replace([':', ' '], "").to_ascii_lowercase();
     }
 
+    /// Checks the settings of the driver that is actually in use.
+    ///
+    /// Only that one: a node driving Incus has every reason to leave the
+    /// Proxmox block at defaults it will never read, and refusing to start
+    /// over a setting that does nothing would be nonsense.
     pub fn validate(&self) -> Result<()> {
-        let p = &self.proxmox;
-        if p.endpoint.is_empty() {
-            bail!("hypervisor.proxmox.endpoint must not be empty");
-        }
-        if !(p.endpoint.starts_with("https://") || p.endpoint.starts_with("http://")) {
-            bail!("hypervisor.proxmox.endpoint must start with https:// or http://");
-        }
-        if !p.fingerprint.is_empty() {
-            if p.fingerprint.len() != 64 || !p.fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
-                bail!("hypervisor.proxmox.fingerprint must be a SHA-256 digest, 64 hexadecimal characters");
-            }
-            if p.insecure {
-                bail!("hypervisor.proxmox.fingerprint and hypervisor.proxmox.insecure contradict each other");
-            }
-        }
-        if !p.token_id.is_empty() && !p.token_id.contains('!') {
-            bail!("hypervisor.proxmox.token_id must have the form user@realm!tokenid");
+        match self.driver {
+            Driver::Proxmox => self.validate_proxmox()?,
+            Driver::Incus => self.validate_incus()?,
         }
         if self.timeout == 0 {
             bail!("hypervisor.timeout must be at least 1 second");
@@ -165,6 +238,58 @@ impl HypervisorConfiguration {
         }
         Ok(())
     }
+
+    fn validate_proxmox(&self) -> Result<()> {
+        let p = &self.proxmox;
+        if p.endpoint.is_empty() {
+            bail!("hypervisor.proxmox.endpoint must not be empty");
+        }
+        if !(p.endpoint.starts_with("https://") || p.endpoint.starts_with("http://")) {
+            bail!("hypervisor.proxmox.endpoint must start with https:// or http://");
+        }
+        check_fingerprint("hypervisor.proxmox", &p.fingerprint, p.insecure)?;
+        if !p.token_id.is_empty() && !p.token_id.contains('!') {
+            bail!("hypervisor.proxmox.token_id must have the form user@realm!tokenid");
+        }
+        Ok(())
+    }
+
+    fn validate_incus(&self) -> Result<()> {
+        let i = &self.incus;
+        if i.is_local() {
+            if i.socket.is_empty() {
+                bail!("hypervisor.incus needs either a socket or an endpoint");
+            }
+        } else {
+            if !i.endpoint.starts_with("https://") {
+                bail!("hypervisor.incus.endpoint must start with https://");
+            }
+            // A remote daemon knows the agent by its certificate alone, so
+            // there is nothing to fall back on when it has nowhere to keep it.
+            if i.client_certificate.is_empty() || i.client_key.is_empty() {
+                bail!(
+                    "hypervisor.incus.client_certificate and hypervisor.incus.client_key must be set to reach a \
+                     remote daemon, which authenticates its clients by certificate"
+                );
+            }
+        }
+        check_fingerprint("hypervisor.incus", &i.fingerprint, i.insecure)
+    }
+}
+
+/// The two things a pinned fingerprint has to be: a digest, and the only
+/// opinion the configuration holds about the certificate.
+fn check_fingerprint(settings: &str, fingerprint: &str, insecure: bool) -> Result<()> {
+    if fingerprint.is_empty() {
+        return Ok(());
+    }
+    if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("{settings}.fingerprint must be a SHA-256 digest, 64 hexadecimal characters");
+    }
+    if insecure {
+        bail!("{settings}.fingerprint and {settings}.insecure contradict each other");
+    }
+    Ok(())
 }
 
 impl ProxmoxConfiguration {
@@ -223,6 +348,35 @@ mod tests {
         assert!(h.validate().is_err());
         h.proxmox.token_id = "root@pam!photon".into();
         h.validate().unwrap();
+    }
+
+    #[test]
+    fn only_the_driver_in_use_is_checked() {
+        // A node driving Incus never reads the Proxmox block, so nonsense in
+        // it is not worth refusing to start over.
+        let mut h = HypervisorConfiguration { driver: Driver::Incus, ..Default::default() };
+        h.proxmox.endpoint = String::new();
+        h.proxmox.token_id = "not a token".into();
+        h.normalise();
+        h.validate().unwrap();
+
+        // Its own block is checked instead.
+        h.incus.socket = String::new();
+        assert!(h.validate().is_err(), "an incus node with neither a socket nor an endpoint has nowhere to go");
+
+        h.incus.endpoint = "https://incus.example.com:8443".into();
+        h.validate().unwrap();
+        h.incus.client_certificate = String::new();
+        assert!(h.validate().is_err(), "a remote daemon knows the agent by its certificate alone");
+    }
+
+    #[test]
+    fn an_empty_project_means_the_default_one() {
+        let mut h = HypervisorConfiguration { driver: Driver::Incus, ..Default::default() };
+        h.incus.project = "  ".into();
+        h.normalise();
+        assert_eq!(h.incus.project, "default");
+        assert!(h.incus.is_local(), "no endpoint means the local socket");
     }
 
     #[test]
