@@ -62,6 +62,7 @@ use self::model::Record;
 use self::spec::{Identity, Notes};
 use super::error::{HypervisorError, Result};
 use super::host;
+use super::notes;
 use super::types::*;
 use super::{
     BackupOptions, Capabilities, CloneOptions, CreateRequest, CreateSource, DeleteOptions, GuestInterface, Hypervisor,
@@ -132,6 +133,8 @@ pub struct Driver {
     /// Storage a new disk lands on, by Virtualizor's `st_uuid`. Empty leaves
     /// the choice to the panel's primary storage.
     storage: String,
+    /// Reads and writes the agent's line in a virtual server's notes.
+    notes: notes::Notebook,
     /// The names of the master's nodes, and when they were read.
     servers: tokio::sync::Mutex<Option<(Instant, Vec<Server>)>>,
     /// Last reading of the host's own processors, for the node status
@@ -150,6 +153,7 @@ impl Driver {
             user: v.user_id,
             plan: v.plan_id,
             storage: v.storage.clone(),
+            notes: notes::Notebook::new(&cfg.machines.tag_prefix),
             servers: tokio::sync::Mutex::new(None),
             host_usage: Mutex::new(None),
         })
@@ -261,7 +265,7 @@ impl Driver {
             // the field, not about its contents: a server with an empty note
             // has no identity, and one whose note was never listed may well
             // have one.
-            let written = vps.has("notes").then(|| spec::read_notes(&vps.text("notes")));
+            let written = vps.has("notes").then(|| self.notes.read(&vps.text("notes")));
             let entry = Entry { id, serid, notes: written.clone().unwrap_or_default(), vps };
             match written {
                 Some(_) => known.push(entry),
@@ -296,7 +300,7 @@ impl Driver {
         let answer = self.client.get("managevps", &vec![p("vpsid", id)]).await?;
         let vps = Record::of(answer.get("vs_info").unwrap_or(&Value::Null))
             .ok_or_else(|| HypervisorError::not_found("machine", id))?;
-        let notes = spec::read_notes(&vps.text("notes"));
+        let notes = self.notes.read(&vps.text("notes"));
         Ok((vps, notes))
     }
 
@@ -319,7 +323,7 @@ impl Driver {
 
     /// Writes the Panel's view of a machine onto its notes.
     async fn write_notes(&self, id: &NativeId, notes: &Notes) -> Result<()> {
-        self.manage(id, vec![p("notes", spec::render_notes(notes))]).await?;
+        self.manage(id, vec![p("notes", self.notes.render(notes))]).await?;
         Ok(())
     }
 
@@ -1027,7 +1031,7 @@ impl Hypervisor for Driver {
             description: wanted.description.clone(),
         };
         let mut form = spec::changes(&wanted);
-        form.push(p("notes", spec::render_notes(&notes)));
+        form.push(p("notes", self.notes.render(&notes)));
         self.manage(&id.id, form).await?;
 
         if req.start {
@@ -1049,7 +1053,7 @@ impl Hypervisor for Driver {
             description: spec.description.clone(),
         };
         let mut form = spec::changes(spec);
-        form.push(p("notes", spec::render_notes(&notes)));
+        form.push(p("notes", self.notes.render(&notes)));
         self.manage(&id.id, form).await?;
         Ok(())
     }
@@ -1076,7 +1080,7 @@ impl Hypervisor for Driver {
         let (_, mut notes) = self.read(&copy.id).await?;
         notes.identity = Identity { uuid: opts.uuid.clone(), tags: Vec::new(), protected: false };
         notes.description = opts.description.clone().or(notes.description);
-        let mut form = vec![p("notes", spec::render_notes(&notes))];
+        let mut form = vec![p("notes", self.notes.render(&notes))];
         if let Some(name) = opts.name.as_deref().filter(|n| !n.is_empty()) {
             form.push(p("hostname", name));
         }

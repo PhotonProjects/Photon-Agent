@@ -40,6 +40,8 @@ pub mod host;
 pub mod incus;
 #[cfg(feature = "libvirt")]
 pub mod libvirt;
+#[cfg(any(feature = "proxmox", feature = "virtualizor"))]
+pub mod notes;
 #[cfg(feature = "proxmox")]
 pub mod proxmox;
 #[cfg(any(feature = "proxmox", feature = "incus", feature = "virtualizor"))]

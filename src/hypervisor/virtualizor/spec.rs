@@ -6,15 +6,12 @@
 //! virtual server. What it has is **notes**: a text field on the Manage VPS
 //! page, visible to administrators and never to the end user, which the panel
 //! itself only ever stores and shows. That is where the Panel's identity goes,
-//! on one line the agent owns:
+//! on one line the agent owns — the format is [`crate::hypervisor::notes`],
+//! shared with the Proxmox driver, which keeps its identifier in a description
+//! for the same reason.
 //!
-//! ```text
-//! [photon] uuid=7f1d2e1e-0000-4000-8000-000000000001 tags=web,prod protected
-//! ```
-//!
-//! Everything else in the field is left exactly as it was found, and is read
-//! back as the machine's description — so an administrator who had written a
-//! note about a server still has it, with one more line above it.
+//! Virtualizor has no tags and no protection flag either, so unlike Proxmox it
+//! puts all three of [`Identity`]'s fields on that line.
 //!
 //! A virtual server carrying no such line belongs to whoever built it. It is
 //! never listed as the Panel's, never counted in its metrics, and nothing the
@@ -32,108 +29,7 @@ use crate::hypervisor::types::*;
 
 use super::model::{self, Record};
 
-/// What marks the line of a note that belongs to this agent.
-pub const MARKER: &str = "[photon]";
-
-/// What the Panel knows about a machine that Virtualizor has nowhere to put.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Identity {
-    /// The Panel's identifier. Empty on a server the Panel does not own.
-    pub uuid: String,
-    pub tags: Vec<String>,
-    /// Refuses destructive operations until it is cleared. Virtualizor has no
-    /// protection of its own, so this is the only thing standing between a
-    /// `DELETE` and a machine the Panel was told to keep.
-    pub protected: bool,
-}
-
-impl Identity {
-    /// Whether there is anything worth writing a line for.
-    pub fn is_empty(&self) -> bool {
-        self.uuid.is_empty() && self.tags.is_empty() && !self.protected
-    }
-}
-
-/// A notes field, split into the line this agent owns and the rest of it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Notes {
-    pub identity: Identity,
-    /// Everything that was not the agent's line, which is the machine's
-    /// description as far as the Panel is concerned.
-    pub description: Option<String>,
-}
-
-/// Reads a notes field.
-///
-/// Anything that is not the agent's line survives unchanged, including a line
-/// that merely mentions the marker in passing: only a line that *starts* with
-/// it is read as the agent's own.
-pub fn read_notes(text: &str) -> Notes {
-    let mut identity = Identity::default();
-    let mut rest: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let Some(fields) = line.trim_start().strip_prefix(MARKER) else {
-            rest.push(line);
-            continue;
-        };
-        for token in fields.split_whitespace() {
-            match token.split_once('=') {
-                Some(("uuid", value)) => identity.uuid = value.to_string(),
-                Some(("tags", value)) => {
-                    identity.tags = value.split(',').map(sanitise_tag).filter(|t| !t.is_empty()).collect();
-                }
-                // A key this version does not know is left alone rather than
-                // guessed at; it belongs to a newer agent, not to this one.
-                Some(_) => {}
-                None if token == "protected" => identity.protected = true,
-                None => {}
-            }
-        }
-    }
-    let description = rest.join("\n").trim().to_string();
-    Notes { identity, description: Some(description).filter(|d| !d.is_empty()) }
-}
-
-/// Writes a notes field back.
-///
-/// The agent's line comes first and the description follows, so that an
-/// administrator reading the Manage VPS page sees who owns the server before
-/// they see what it is for.
-pub fn render_notes(notes: &Notes) -> String {
-    let mut out = String::new();
-    if !notes.identity.is_empty() {
-        out.push_str(MARKER);
-        if !notes.identity.uuid.is_empty() {
-            out.push_str(" uuid=");
-            out.push_str(&notes.identity.uuid);
-        }
-        // Sanitised here and not only when a tag arrives, because this is the
-        // line that has to be readable again: a tag with a space in it would
-        // silently take the rest of the line with it.
-        let tags: Vec<String> = notes.identity.tags.iter().map(|t| sanitise_tag(t)).filter(|t| !t.is_empty()).collect();
-        if !tags.is_empty() {
-            out.push_str(" tags=");
-            out.push_str(&tags.join(","));
-        }
-        if notes.identity.protected {
-            out.push_str(" protected");
-        }
-    }
-    if let Some(description) = notes.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(description);
-    }
-    out
-}
-
-/// Strips what would break the line a tag is written on.
-///
-/// Tags are stored space and comma separated, so a tag may contain neither.
-pub fn sanitise_tag(tag: &str) -> String {
-    tag.trim().chars().filter(|c| !c.is_whitespace() && *c != ',' && *c != '=').collect()
-}
+pub use crate::hypervisor::notes::{Identity, Notes, sanitise_tag};
 
 /// What kind of guest a virtualisation technology produces.
 ///
@@ -420,80 +316,6 @@ mod tests {
 
     fn record(value: serde_json::Value) -> Record {
         Record::of(&value).expect("an object")
-    }
-
-    #[test]
-    fn an_identity_round_trips_through_a_note() {
-        let notes = Notes {
-            identity: Identity {
-                uuid: "7f1d2e1e-0000-4000-8000-000000000001".into(),
-                tags: vec!["web".into(), "prod".into()],
-                protected: true,
-            },
-            description: Some("the public web server".into()),
-        };
-        let text = render_notes(&notes);
-        assert_eq!(
-            text,
-            "[photon] uuid=7f1d2e1e-0000-4000-8000-000000000001 tags=web,prod protected\nthe public web server"
-        );
-        assert_eq!(read_notes(&text), notes);
-    }
-
-    #[test]
-    fn what_an_administrator_wrote_survives_being_adopted() {
-        // A server that was there before the Panel, with a note on it.
-        let existing = "billed to account 4412\ndo not reboot during business hours";
-        let before = read_notes(existing);
-        assert_eq!(before.identity, Identity::default(), "nobody owns it yet");
-        assert_eq!(before.description.as_deref(), Some(existing));
-
-        let after = render_notes(&Notes {
-            identity: Identity { uuid: "u-1".into(), ..Identity::default() },
-            description: before.description.clone(),
-        });
-        assert!(after.starts_with("[photon] uuid=u-1\n"));
-        assert!(after.contains("billed to account 4412"), "{after}");
-        assert!(after.contains("do not reboot during business hours"), "{after}");
-
-        // And releasing it leaves exactly what was there to begin with.
-        let released = render_notes(&Notes { identity: Identity::default(), description: before.description });
-        assert_eq!(released, existing);
-    }
-
-    #[test]
-    fn only_a_line_that_starts_with_the_marker_is_the_agents() {
-        // A note that talks about the agent is a note, not an identity.
-        let notes = read_notes("this one is managed by [photon] now\n[photon] uuid=u-2");
-        assert_eq!(notes.identity.uuid, "u-2");
-        assert_eq!(notes.description.as_deref(), Some("this one is managed by [photon] now"));
-    }
-
-    #[test]
-    fn a_key_a_newer_agent_wrote_is_left_alone() {
-        let notes = read_notes("[photon] uuid=u-3 pool=fast tags=a");
-        assert_eq!(notes.identity.uuid, "u-3");
-        assert_eq!(notes.identity.tags, ["a"]);
-        assert_eq!(notes.description, None, "its line is still the agent's line");
-    }
-
-    #[test]
-    fn tags_cannot_break_the_line_they_are_written_on() {
-        let notes = Notes {
-            identity: Identity { uuid: "u".into(), tags: vec!["two words".into(), "a,b".into()], protected: false },
-            description: None,
-        };
-        let text = render_notes(&notes);
-        assert_eq!(read_notes(&text).identity.tags, ["twowords", "ab"]);
-    }
-
-    #[test]
-    fn an_empty_identity_writes_no_line_at_all() {
-        assert_eq!(render_notes(&Notes::default()), "");
-        assert_eq!(
-            render_notes(&Notes { identity: Identity::default(), description: Some("just a note".into()) }),
-            "just a note"
-        );
     }
 
     #[test]

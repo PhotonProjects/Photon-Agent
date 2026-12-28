@@ -4,32 +4,50 @@
 //!
 //! Proxmox identifies a machine by a number that is only unique within a
 //! cluster and is reused once a machine is deleted. The Panel identifies it by
-//! a UUID. The agent keeps the two together by writing a tag on every machine
-//! it owns:
+//! a UUID. The agent keeps the two together with two marks on every machine it
+//! owns — one tag, and one line in the Notes:
 //!
 //! ```text
-//! tags: photon-7f1d2e1e-0000-4000-8000-000000000001
+//! tags:  photon
+//! notes: [photon] uuid=7f1d2e1e-0000-4000-8000-000000000001
 //! ```
 //!
-//! A tag rather than a line in the description, because `/cluster/resources`
-//! returns tags for every machine of the cluster in a single call. Listing a
-//! hundred machines therefore costs one request, and an agent that loses its
-//! local index rebuilds it from the hypervisor itself instead of orphaning
-//! everything it used to manage.
+//! The tag says *who owns this guest*, the line says *which one it is*. That
+//! division is for the person looking at the tree in the Proxmox web
+//! interface: a tag is drawn beside every guest's name, and forty-three
+//! characters of hexadecimal there is noise next to a guest called `web-01`
+//! and useless to the reader, while one short word is exactly the label they
+//! would have written themselves. The identifier is still one click away, in a
+//! field made for text, and keeps the whole line format the Virtualizor driver
+//! uses — see [`crate::hypervisor::notes`].
 //!
-//! The tag is also what separates the Panel's machines from the node's own.
+//! The tag alone is what separates the Panel's machines from the node's own.
 //! A guest that carries none belongs to whoever built it: it is never listed
 //! as the Panel's, never counted in its metrics, and nothing the Panel asks
-//! for can reach it. Writing that one tag is the whole of adopting a machine,
-//! and erasing it the whole of letting it go — which is why taking over a
-//! guest that has been serving for a year changes nothing about it.
+//! for can reach it. Writing the tag and the line is the whole of adopting a
+//! machine, and erasing them the whole of letting it go — which is why taking
+//! over a guest that has been serving for a year changes nothing about it.
+//!
+//! An agent upgraded from an older release finds guests carrying the whole
+//! identifier in a tag, `photon-7f1d2e1e-…`. Those are still recognised,
+//! everywhere the new marks are, and the next write moves each of them over.
+//! Nothing has to be migrated by hand and nothing is lost by downgrading
+//! except the readability.
 //!
 //! # One call rather than one call per machine
 //!
 //! Live usage comes from `/cluster/resources`, which carries CPU, memory,
-//! disk and network counters for every guest at once. Full specifications
-//! still need one configuration read each, so [`Hypervisor::list`] fetches
-//! them a few at a time rather than in sequence or all at once.
+//! disk and network counters for every guest at once — but not their notes,
+//! which is the whole cost of moving the identifier there. So the driver keeps
+//! what it has read: a guest's number maps to its UUID in [`Driver::known`],
+//! filled by every listing and by every machine this agent creates or links.
+//! Metrics then stay one request for the whole node, as they were, and the
+//! only call that ever reads a configuration just to learn an identifier is
+//! the first one after a restart.
+//!
+//! Full specifications still need one configuration read each, so
+//! [`Hypervisor::list`] fetches them a few at a time rather than in sequence
+//! or all at once.
 
 mod client;
 mod lxc;
@@ -38,6 +56,8 @@ mod propstring;
 mod qemu;
 mod snippets;
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -45,6 +65,7 @@ use futures_util::StreamExt;
 use self::client::{Client, Params, p, segment};
 use self::model::{RawConfig, raw_bool, raw_str};
 use super::error::{HypervisorError, Result};
+use super::notes::{self, looks_like_uuid};
 use super::types::*;
 use super::{
     BackupOptions, Capabilities, CloneOptions, CreateRequest, CreateSource, DeleteOptions, GuestInterface, Hypervisor,
@@ -65,8 +86,19 @@ pub struct Driver {
     node: String,
     /// Whether machines on other nodes of the cluster are managed too.
     cluster_wide: bool,
-    /// Prefix of the tag carrying the Panel's identifier.
+    /// The tag that marks a guest as the Panel's, and the prefix of the
+    /// whole-identifier tag older releases wrote.
     tag_prefix: String,
+    /// Reads and writes the agent's line in a guest's Notes.
+    notes: notes::Notebook,
+    /// Guest number to Panel identifier, for everything that works from
+    /// `/cluster/resources` — which carries tags and not notes.
+    ///
+    /// A cache and never a source of truth: a miss costs one configuration
+    /// read, an entry for a guest that has gone costs nothing, and a wrong
+    /// entry cannot outlive the guest's number being reused because every
+    /// path that frees a number clears it.
+    known: Mutex<HashMap<u32, String>>,
 }
 
 impl Driver {
@@ -81,6 +113,8 @@ impl Driver {
             node,
             cluster_wide: cfg.hypervisor.proxmox.cluster_wide,
             tag_prefix: cfg.machines.tag_prefix.clone(),
+            notes: notes::Notebook::new(&cfg.machines.tag_prefix),
+            known: Mutex::new(HashMap::new()),
         })
     }
 
@@ -89,38 +123,61 @@ impl Driver {
         format!("/nodes/{}/{}/{}", segment(&id.node), kind_path(id.kind), id.id)
     }
 
-    /// The tag that marks a machine as belonging to one Panel identifier.
+    /// The whole-identifier tag older releases of this agent wrote.
+    ///
+    /// Never written any more, and still read everywhere, so that an upgrade
+    /// does not lose a single machine. See the module documentation.
     fn uuid_tag(&self, uuid: &str) -> String {
         format!("{}-{}", self.tag_prefix, uuid.to_ascii_lowercase())
     }
 
-    /// Replaces the identifier tag a machine inherited with its own.
+    /// Writes the Panel's identifier onto a machine, keeping everything an
+    /// administrator put there.
     ///
-    /// Needed wherever Proxmox builds a machine out of another one and copies
-    /// its tags along with the rest. Only identifiers go: the tag the source
-    /// answered to, and anything else shaped like one. A tag an administrator
-    /// wrote under the same prefix is theirs and survives the copy.
-    async fn retag(&self, id: &MachineId, source: &str) -> Result<()> {
+    /// This is the whole of adopting a guest, and the whole of repairing a
+    /// copy: Proxmox builds a machine out of another one and takes its tags
+    /// and its notes along with the rest, so the copy would otherwise answer
+    /// to its source's name.
+    ///
+    /// Only identifiers go. The tag an administrator wrote under the same
+    /// prefix is theirs, and the note they wrote is theirs, and both survive.
+    async fn claim(&self, id: &MachineId, source: &str) -> Result<()> {
         let current = self.config_of(id).await?;
         let kept = self.without_identifiers(&raw_str(&current, "tags").unwrap_or_default(), source);
-        let params = vec![p("tags", self.tags_param(&id.uuid, &kept))];
+        let written = self.notes.read(&raw_str(&current, "description").unwrap_or_default());
+        let params =
+            vec![p("tags", self.tags_param(&kept)), self.identity_param(&id.uuid, written.description.as_deref())];
         self.client.put::<serde_json::Value>(&format!("{}/config", self.base(id)), &params).await?;
+        self.remember(id, &id.uuid);
         Ok(())
     }
 
-    /// The tags of a machine with every Panel identifier taken out of them.
+    /// The tags of a machine with every mark of this agent taken out of them.
+    ///
+    /// That is the marker itself, the whole-identifier tag the `source`
+    /// answered to, and anything else shaped like one of those — a copy
+    /// inherits them all.
     fn without_identifiers(&self, tags: &str, source: &str) -> Vec<String> {
         let prefix = format!("{}-", self.tag_prefix);
         let inherited = self.uuid_tag(source);
         tags.split([';', ','])
             .map(str::trim)
-            .filter(|t| !t.is_empty() && *t != inherited)
+            .filter(|t| !t.is_empty() && *t != inherited && *t != self.tag_prefix)
             .filter(|t| !t.strip_prefix(&prefix).is_some_and(looks_like_uuid))
             .map(str::to_string)
             .collect()
     }
 
-    /// Reads the Panel identifier back out of a machine's tags.
+    /// Whether a machine's tags say this agent owns it.
+    ///
+    /// The marker on its own, or the whole-identifier tag of a release that
+    /// predates it.
+    fn marked(&self, tags: &str) -> bool {
+        tags.split([';', ',']).map(str::trim).any(|t| t == self.tag_prefix) || self.uuid_from_tags(tags).is_some()
+    }
+
+    /// Reads a Panel identifier out of a machine's tags, for a machine an
+    /// older release of this agent claimed.
     ///
     /// Only a tag shaped `prefix-<uuid>` counts. An administrator is free to
     /// write `photon-staging` on their own machine, and Proxmox sorts tags
@@ -142,6 +199,72 @@ impl Driver {
             .map(str::to_string)
     }
 
+    /// The Panel identifier a configuration carries, from wherever it is kept.
+    fn identity_of(&self, cfg: &RawConfig) -> Option<String> {
+        let written = self.notes.read(&raw_str(cfg, "description").unwrap_or_default()).identity.uuid;
+        match written.is_empty() {
+            false => Some(written),
+            true => self.uuid_from_tags(&raw_str(cfg, "tags").unwrap_or_default()),
+        }
+    }
+
+    /// The `description` to write for a machine that answers to `uuid`,
+    /// keeping the note an administrator left on it.
+    fn identity_param(&self, uuid: &str, description: Option<&str>) -> (String, String) {
+        p("description", self.notes.written(uuid, description))
+    }
+
+    /// Notes that a guest number answers to an identifier.
+    fn remember(&self, id: &MachineId, uuid: &str) {
+        if let Some(number) = id.id.number()
+            && !uuid.is_empty()
+        {
+            self.cache().insert(number, uuid.to_ascii_lowercase());
+        }
+    }
+
+    /// What a guest number answered to the last time anything read it.
+    fn recall(&self, number: u32) -> Option<String> {
+        self.cache().get(&number).cloned()
+    }
+
+    /// Forgets a guest number, which Proxmox will hand to another machine.
+    fn forget(&self, id: &MachineId) {
+        if let Some(number) = id.id.number() {
+            self.cache().remove(&number);
+        }
+    }
+
+    /// A poisoned cache is still a cache: a panic while holding this lock
+    /// cannot leave an identifier half-written, and refusing to serve metrics
+    /// over it would be the only real damage.
+    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<u32, String>> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads the identifier of machines this agent has not seen yet.
+    ///
+    /// Normally does nothing at all. It earns its place after a restart, in
+    /// the window between metrics starting to flow and the first full listing,
+    /// and on a cluster where another node's agent linked a guest this one is
+    /// also watching.
+    async fn learn(&self, ids: Vec<MachineId>) {
+        tracing::debug!(count = ids.len(), "reading the identifiers of machines this agent has not seen yet");
+        let _: Vec<()> = futures_util::stream::iter(ids.into_iter().map(|id| async move {
+            match self.config_of(&id).await {
+                Ok(cfg) => {
+                    if let Some(uuid) = self.identity_of(&cfg) {
+                        self.remember(&id, &uuid);
+                    }
+                }
+                Err(e) => tracing::debug!(machine = %id, error = %e, "unable to read an identifier"),
+            }
+        }))
+        .buffer_unordered(LIST_CONCURRENCY)
+        .collect()
+        .await;
+    }
+
     /// Reads a machine's configuration.
     async fn config_of(&self, id: &MachineId) -> Result<RawConfig> {
         self.client.get(&format!("{}/config", self.base(id))).await
@@ -158,23 +281,39 @@ impl Driver {
             .collect())
     }
 
-    /// Turns one cluster resource entry into the identity of a machine the
-    /// Panel owns.
+    /// Whether a cluster entry is a machine the Panel owns.
     ///
-    /// A guest with no identifier tag is not one of them, so it is left out of
+    /// A guest carrying no marker is not one of them, so it is left out of
     /// everything that walks this: the listing, the metrics, the reconcile
     /// loop. [`Driver::discover`] is where those are found instead.
-    fn id_of(&self, r: &model::Resource) -> Option<MachineId> {
-        let id = self.address_of(r)?;
-        (!id.uuid.is_empty()).then_some(id)
+    ///
+    /// This is the one question `/cluster/resources` can answer on its own,
+    /// which is why the marker is a tag and not a line in the notes: asking
+    /// *who owns this* costs one request for the whole cluster, and asking
+    /// *which machine is it* then only has to be asked about the Panel's own.
+    fn ours(&self, r: &model::Resource) -> bool {
+        r.tags.as_deref().is_some_and(|t| self.marked(t))
     }
 
-    /// Where a machine is, whether or not the Panel knows it exists.
+    /// Where a machine is, and which one it is if that is already known.
+    ///
+    /// The identifier comes from a whole-identifier tag if the guest carries
+    /// one, and otherwise from what was read the last time: a cluster entry
+    /// does not carry notes. It is empty on a guest nobody has claimed, and on
+    /// one this agent has not read yet — [`Driver::learn`] settles the
+    /// difference.
     fn address_of(&self, r: &model::Resource) -> Option<MachineId> {
+        let number = u32::try_from(r.vmid?).ok()?;
+        let uuid = r
+            .tags
+            .as_deref()
+            .and_then(|t| self.uuid_from_tags(t))
+            .or_else(|| self.ours(r).then(|| self.recall(number)).flatten())
+            .unwrap_or_default();
         Some(MachineId {
-            uuid: r.tags.as_deref().and_then(|t| self.uuid_from_tags(t)).unwrap_or_default(),
+            uuid,
             node: r.node.clone()?,
-            id: u32::try_from(r.vmid?).ok()?.into(),
+            id: number.into(),
             kind: if r.kind == "lxc" { MachineKind::Container } else { MachineKind::Qemu },
         })
     }
@@ -202,24 +341,32 @@ impl Driver {
 
     /// Builds the agent's view of one machine from a cluster entry and its
     /// configuration.
-    fn machine_from(&self, r: &model::Resource, id: MachineId, cfg: &RawConfig) -> Machine {
+    ///
+    /// This is where the identifier of a machine listed from the cluster is
+    /// finally read, the configuration being the first thing in hand that
+    /// carries the notes.
+    fn machine_from(&self, r: &model::Resource, mut id: MachineId, cfg: &RawConfig) -> Machine {
         let mut spec = match id.kind {
             MachineKind::Qemu => qemu::to_spec(cfg),
             MachineKind::Container => lxc::to_spec(cfg),
         };
-        // Hidden by name rather than by prefix: a tag an administrator wrote
-        // that happens to start the same way is theirs, and writing the spec
-        // back must not drop it.
-        let marker = self.uuid_tag(&id.uuid);
-        spec.tags.retain(|t| t != &marker);
+        let written = self.notes.read(spec.description.as_deref().unwrap_or_default());
+        if id.uuid.is_empty() {
+            id.uuid = written.identity.uuid.clone();
+        }
+        // The agent's own line and its own tag are bookkeeping, not something
+        // the Panel put there, so neither is shown back to it. Tags are hidden
+        // by name rather than by prefix: one an administrator wrote that
+        // happens to start the same way is theirs, and writing the spec back
+        // must not drop it.
+        spec.description = written.description;
+        spec.tags = self.without_identifiers(&spec.tags.join(";"), &id.uuid);
         Machine {
             name: if spec.name.is_empty() { r.name.clone().unwrap_or_default() } else { spec.name.clone() },
             state: parse_state(r.status.as_deref()),
             uptime: r.uptime.unwrap_or(0),
             template: r.template.unwrap_or(false),
             lock: r.lock.clone().or_else(|| raw_str(cfg, "lock")).filter(|l| !l.is_empty()),
-            // The identifying tag is the agent's bookkeeping, not something
-            // the Panel put there, so it is not shown back to it.
             tags: spec.tags.clone(),
             id,
             spec,
@@ -231,13 +378,12 @@ impl Driver {
         Ok(self.storages(node).await?.into_iter().filter(|s| s.active && s.accepts(content)).collect())
     }
 
-    /// Writes the tag that ties a machine to its Panel identifier, keeping the
-    /// tags the Panel itself asked for.
-    fn tags_param(&self, uuid: &str, tags: &[String]) -> String {
+    /// Writes the tag that marks a machine as the Panel's, keeping the tags
+    /// the Panel itself asked for.
+    fn tags_param(&self, tags: &[String]) -> String {
         let mut all: Vec<String> = tags.iter().filter(|t| !t.is_empty()).cloned().collect();
-        let tag = self.uuid_tag(uuid);
-        if !all.contains(&tag) {
-            all.push(tag);
+        if !all.iter().any(|t| t == &self.tag_prefix) {
+            all.push(self.tag_prefix.clone());
         }
         all.join(";")
     }
@@ -417,17 +563,6 @@ fn container_interface(entry: model::ContainerInterface) -> GuestInterface {
         mac: entry.hwaddr.and_then(|m| m.parse().ok()),
         addresses: [address(entry.inet), address(entry.inet6)].into_iter().flatten().collect(),
     }
-}
-
-/// Whether a tag's suffix has the shape of a UUID, `8-4-4-4-12` hexadecimal.
-///
-/// Only the shape matters: this tells an identifier the Panel wrote apart
-/// from a word an administrator wrote, nothing more.
-fn looks_like_uuid(value: &str) -> bool {
-    let groups: Vec<&str> = value.split('-').collect();
-    groups.len() == 5
-        && [8, 4, 4, 4, 12] == [groups[0].len(), groups[1].len(), groups[2].len(), groups[3].len(), groups[4].len()]
-        && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// `qemu` or `lxc`, the two paths every machine endpoint hangs off.
@@ -661,25 +796,60 @@ impl Hypervisor for Driver {
     ///
     /// The Panel sends a UUID; the node and the number it maps to can change
     /// under the agent's feet when a machine is migrated. Resolving through
-    /// the cluster's own view keeps a migrated machine reachable, and the tag
-    /// is matched whole, so a machine carrying several of them is still
-    /// found by the one that was asked for.
+    /// the cluster's own view keeps a migrated machine reachable.
+    ///
+    /// An agent that has just started knows no identifiers yet, so a machine
+    /// that is not found among those it does know is looked for the expensive
+    /// way, one configuration read per guest the Panel owns. That happens once
+    /// per guest for the lifetime of the agent, and is what lets one that lost
+    /// its local index rebuild it from the hypervisor rather than orphaning
+    /// everything it used to manage.
     async fn resolve(&self, uuid: &str) -> Result<MachineId> {
-        let tag = self.uuid_tag(uuid);
-        for r in self.resources().await? {
-            if r.tags.as_deref().is_some_and(|t| t.split([';', ',']).any(|x| x.trim() == tag))
-                && let Some(id) = self.id_of(&r)
-            {
-                return Ok(MachineId { uuid: uuid.to_string(), ..id });
+        let mine: Vec<MachineId> =
+            self.resources().await?.into_iter().filter(|r| self.ours(r)).filter_map(|r| self.address_of(&r)).collect();
+        if let Some(id) = mine.iter().find(|id| id.uuid.eq_ignore_ascii_case(uuid)) {
+            return Ok(MachineId { uuid: uuid.to_string(), ..id.clone() });
+        }
+        let unread: Vec<MachineId> = mine.into_iter().filter(|id| id.uuid.is_empty()).collect();
+        if !unread.is_empty() {
+            self.learn(unread.clone()).await;
+            for id in unread {
+                if let Some(found) = id.id.number().and_then(|n| self.recall(n))
+                    && found.eq_ignore_ascii_case(uuid)
+                {
+                    return Ok(MachineId { uuid: uuid.to_string(), ..id });
+                }
             }
         }
         Err(HypervisorError::not_found("machine", uuid))
     }
 
     async fn list(&self) -> Result<Vec<Machine>> {
-        let found =
-            self.resources().await?.into_iter().filter_map(|r| self.id_of(&r).map(|id| (r, id))).collect::<Vec<_>>();
-        Ok(self.describe(found).await)
+        let found = self
+            .resources()
+            .await?
+            .into_iter()
+            .filter(|r| self.ours(r))
+            .filter_map(|r| self.address_of(&r).map(|id| (r, id)))
+            .collect::<Vec<_>>();
+        let mut out = Vec::with_capacity(found.len());
+        for machine in self.describe(found).await {
+            // Marked, but with no identifier anywhere on it. Somebody wrote
+            // the agent's tag by hand, or deleted the line under it. Claiming
+            // it would be deciding on their behalf which machine it is, so it
+            // is reported and left exactly as it is.
+            if machine.id.uuid.is_empty() {
+                tracing::warn!(
+                    machine = %machine.id,
+                    "this guest carries the agent's tag but names no machine in its notes; \
+                     link it from the Panel, or remove the tag"
+                );
+                continue;
+            }
+            self.remember(&machine.id, &machine.id.uuid);
+            out.push(machine);
+        }
+        Ok(out)
     }
 
     /// Every guest of the node that answers to no Panel identifier.
@@ -694,10 +864,18 @@ impl Hypervisor for Driver {
             .resources()
             .await?
             .into_iter()
-            .filter(|r| self.id_of(r).is_none())
+            .filter(|r| !self.ours(r))
             .filter_map(|r| self.address_of(&r).map(|id| (r, id)))
             .collect::<Vec<_>>();
-        Ok(self.describe(found).await)
+        let mut found = self.describe(found).await;
+        // Offered with no identifier even where a line in the notes still
+        // names one. That line is left over — from a machine that was
+        // released, or from a tag somebody deleted by hand — and linking the
+        // guest again is what decides who it answers to.
+        for machine in &mut found {
+            machine.id.uuid.clear();
+        }
+        Ok(found)
     }
 
     async fn get(&self, id: &MachineId) -> Result<Machine> {
@@ -728,24 +906,28 @@ impl Hypervisor for Driver {
                 ci.network_data = documents.network;
             }
         }
+        self.remember(&machine.id, &machine.id.uuid);
         Ok(machine)
     }
 
-    /// Adopting is retagging a machine that had no identifier: the same single
+    /// Adopting is claiming a machine that had no identifier: the same single
     /// write a copy gets, on a guest nobody claimed.
     async fn adopt(&self, id: &MachineId, uuid: &str) -> Result<()> {
-        self.retag(&MachineId { uuid: uuid.to_string(), ..id.clone() }, uuid).await
+        self.claim(&MachineId { uuid: uuid.to_string(), ..id.clone() }, uuid).await
     }
 
-    /// Erases the identifier, keeping every other tag the machine carries.
+    /// Erases both of the agent's marks, keeping every tag and every word the
+    /// machine carries besides.
     ///
     /// The machine keeps running, keeps its disks and keeps its name. All that
     /// changes is that this agent stops answering for it.
     async fn release(&self, id: &MachineId) -> Result<()> {
         let current = self.config_of(id).await?;
         let kept = self.without_identifiers(&raw_str(&current, "tags").unwrap_or_default(), &id.uuid);
-        let params = vec![p("tags", kept.join(";"))];
+        let written = self.notes.read(&raw_str(&current, "description").unwrap_or_default());
+        let params = vec![p("tags", kept.join(";")), p("description", written.description.unwrap_or_default())];
         self.client.put::<serde_json::Value>(&format!("{}/config", self.base(id)), &params).await?;
+        self.forget(id);
         Ok(())
     }
 
@@ -805,7 +987,11 @@ impl Hypervisor for Driver {
         };
         params.push(p("vmid", vmid));
         if !restoring {
-            params.push(p("tags", self.tags_param(&req.uuid, &req.spec.tags)));
+            params.push(p("tags", self.tags_param(&req.spec.tags)));
+            // The description the specification asked for, with the agent's
+            // line written above it.
+            params.retain(|(k, _)| k != "description");
+            params.push(self.identity_param(&req.uuid, req.spec.description.as_deref()));
         }
 
         match &req.source {
@@ -836,15 +1022,18 @@ impl Hypervisor for Driver {
         let upid: String =
             self.client.post(&format!("/nodes/{}/{}", segment(&node), kind_path(req.kind)), &params).await?;
         let t = task(&node, upid);
+        self.remember(&id, &req.uuid);
         tracing::info!(machine = %id, task = %t.id, "creating a machine");
 
         if restoring {
             self.wait_for(&t).await?;
             let restored = self.get(&id).await?.spec;
             let mut wanted = req.spec.over(&restored);
-            // An archive carries the tags of the machine it was taken from,
-            // its Panel identifier among them. The restored machine is not
-            // that machine and must not answer to its name.
+            // An archive carries the marks of the machine it was taken from.
+            // The restored machine is not that machine and must not answer to
+            // its name; its notes are already read clean by `get`, and its
+            // tags are stripped here, before `reconfigure` writes this
+            // machine's own.
             wanted.tags = self.without_identifiers(&wanted.tags.join(";"), &req.uuid);
             if req.kind == MachineKind::Container {
                 for nic in &mut wanted.networks {
@@ -900,9 +1089,12 @@ impl Hypervisor for Driver {
                 }
             }
         }
-        // Never drop the tag that ties the machine to the Panel.
-        params.retain(|(k, _)| k != "tags");
-        params.push(p("tags", self.tags_param(&id.uuid, &spec.tags)));
+        // Never drop either of the marks that tie the machine to the Panel.
+        // Both fields are rewritten whole by an update, so the agent's tag and
+        // the agent's line have to be put back into them every time.
+        params.retain(|(k, _)| k != "tags" && k != "description");
+        params.push(p("tags", self.tags_param(&spec.tags)));
+        params.push(self.identity_param(&id.uuid, spec.description.as_deref()));
         if !removed.is_empty() {
             params.push(p("delete", removed.join(",")));
         }
@@ -940,6 +1132,9 @@ impl Hypervisor for Driver {
         if id.kind == MachineKind::Qemu {
             snippets::remove(&id.node, &id.uuid, &self.client).await;
         }
+        // Proxmox hands a freed number to the next machine created, which
+        // would otherwise inherit this one's identifier from the cache.
+        self.forget(id);
         tracing::info!(machine = %id, "deleting a machine");
         Ok(task(&id.node, upid))
     }
@@ -972,12 +1167,12 @@ impl Hypervisor for Driver {
         tracing::info!(source = %id, copy = %copy, full = opts.full, "cloning a machine");
         let task = task(&target_node, upid);
 
-        // Proxmox copies the source's tags, the one tying it to its Panel
-        // identifier included: the copy would answer to its source's uuid and
-        // to none of its own, and resolving that uuid would find two
-        // machines. Rewritten as soon as the copy exists.
+        // Proxmox copies the source's tags and its notes, the marks tying it
+        // to its Panel identifier included: the copy would answer to its
+        // source's uuid and to none of its own, and resolving that uuid would
+        // find two machines. Rewritten as soon as the copy exists.
         self.wait_for(&task).await?;
-        self.retag(&copy, &id.uuid).await?;
+        self.claim(&copy, &id.uuid).await?;
         Ok((copy, task))
     }
 
@@ -1077,13 +1272,32 @@ impl Hypervisor for Driver {
 
     // --- metrics -----------------------------------------------------------
 
+    /// Live usage of every machine the Panel owns, in one request.
+    ///
+    /// Runs every few seconds for the lifetime of the node, so it reads no
+    /// configuration: the marker tag says which guests to report on, and
+    /// [`Driver::known`] says which machine each of them is. Only a guest this
+    /// agent has never read is looked up, and only once — in practice that is
+    /// the first call after a restart and nothing else.
     async fn stats(&self) -> Result<Vec<MachineStats>> {
-        Ok(self
+        let mine: Vec<(model::Resource, MachineId)> = self
             .resources()
             .await?
             .into_iter()
-            .filter_map(|r| {
-                let id = self.id_of(&r)?;
+            .filter(|r| self.ours(r))
+            .filter_map(|r| self.address_of(&r).map(|id| (r, id)))
+            .collect();
+        let unread: Vec<MachineId> =
+            mine.iter().filter(|(_, id)| id.uuid.is_empty()).map(|(_, id)| id.clone()).collect();
+        if !unread.is_empty() {
+            self.learn(unread).await;
+        }
+        Ok(mine
+            .into_iter()
+            .filter_map(|(r, mut id)| {
+                if id.uuid.is_empty() {
+                    id.uuid = id.id.number().and_then(|n| self.recall(n))?;
+                }
                 Some(MachineStats {
                     uuid: id.uuid.clone(),
                     id: id.id,
@@ -1261,7 +1475,12 @@ impl Hypervisor for Driver {
         }
         let mut params = restore_params(id.kind, &opts.backup);
         params.push(p("vmid", &id.id));
-        params.push(p("tags", self.tags_param(&id.uuid, &machine.tags)));
+        // An archive holds the tags and the notes of the machine it was taken
+        // from, which may well be another machine entirely. Both are written
+        // over as the archive is unpacked, so this machine never answers,
+        // even for a moment, to a name that is not its own.
+        params.push(p("tags", self.tags_param(&machine.tags)));
+        params.push(self.identity_param(&id.uuid, machine.spec.description.as_deref()));
         match &opts.storage {
             Some(storage) => params.push(p("storage", storage)),
             None if id.kind == MachineKind::Container => {
@@ -1493,29 +1712,55 @@ mod tests {
         assert_eq!(d.base(&ct), "/nodes/pve1/lxc/200");
     }
 
+    const UUID: &str = "7f1d2e1e-0000-4000-8000-000000000001";
+
     #[test]
-    fn the_panel_identifier_survives_a_round_trip_through_tags() {
+    fn a_machine_is_marked_with_one_short_tag_and_named_in_its_notes() {
         let d = driver();
-        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
-        let tag = d.uuid_tag(uuid);
-        assert_eq!(tag, format!("photon-{uuid}"));
-        assert_eq!(d.uuid_from_tags(&format!("production;{tag};web")).as_deref(), Some(uuid));
-        assert_eq!(d.uuid_from_tags("production;web"), None);
+        // What the tree beside a guest's name shows is the word, and nothing
+        // else: the point of keeping the identifier out of it.
+        assert_eq!(d.tags_param(&["web".into(), "prod".into()]), "web;prod;photon");
+        assert_eq!(d.tags_param(&[]), "photon");
+        assert_eq!(d.tags_param(&["photon".into()]), "photon", "and never written twice");
+
+        let (key, value) = d.identity_param(UUID, Some("the public web server"));
+        assert_eq!(key, "description");
+        assert_eq!(value, format!("[photon] uuid={UUID}\nthe public web server"));
+    }
+
+    /// A configuration, as the hypervisor answers with one.
+    fn config(value: serde_json::Value) -> RawConfig {
+        serde_json::from_value(value).expect("a machine configuration")
+    }
+
+    #[test]
+    fn an_identifier_is_read_from_the_notes_and_from_an_older_agents_tag() {
+        let d = driver();
+        let written = config(serde_json::json!({"tags": "photon;web", "description": format!("[photon] uuid={UUID}")}));
+        assert_eq!(d.identity_of(&written).as_deref(), Some(UUID));
+
+        // What an agent that predates the notes wrote is still an answer.
+        let legacy = config(serde_json::json!({"tags": format!("web;photon-{UUID}")}));
+        assert_eq!(d.identity_of(&legacy).as_deref(), Some(UUID));
+        assert!(d.marked(&format!("web;photon-{UUID}")), "and still says the machine is the panel's");
+
+        // A guest nobody claimed names nobody, however it is tagged.
+        assert_eq!(d.identity_of(&config(serde_json::json!({"tags": "mail;production"}))), None);
+        assert!(!d.marked("mail;production"));
     }
 
     #[test]
     fn a_tag_an_administrator_wrote_is_not_taken_for_an_identifier() {
         let d = driver();
-        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
         // Proxmox sorts tags, so one an administrator wrote can come first
         // and still carry the prefix.
-        let tags = format!("photon-staging;{};web", d.uuid_tag(uuid));
-        assert_eq!(d.uuid_from_tags(&tags).as_deref(), Some(uuid));
+        assert_eq!(d.uuid_from_tags(&format!("photon-staging;photon-{UUID};web")).as_deref(), Some(UUID));
 
         // And on its own it is not an identifier at all. Reading it as one
         // would hand the Panel a machine called `staging` that it never
         // created, and hide that machine from the import it belongs in.
         assert_eq!(d.uuid_from_tags("photon-staging;web"), None);
+        assert!(!d.marked("photon-staging;web"), "nor does it make the guest the panel's");
     }
 
     /// A `/cluster/resources` entry, as the hypervisor writes it.
@@ -1524,18 +1769,26 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_that_carries_no_identifier_is_not_one_of_the_panels() {
+    fn a_guest_that_carries_no_marker_is_not_one_of_the_panels() {
         let d = driver();
-        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
-        let ours = resource(serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 110, "tags": d.uuid_tag(uuid)}));
+        let ours = resource(serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 110, "tags": "photon;web"}));
+        let legacy = resource(
+            serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 111, "tags": format!("photon-{UUID}")}),
+        );
         let theirs =
             resource(serde_json::json!({"type": "lxc", "node": "pve1", "vmid": 100, "tags": "mail;production"}));
 
-        assert_eq!(d.id_of(&ours).map(|i| i.uuid).as_deref(), Some(uuid));
-        assert!(d.id_of(&theirs).is_none(), "a guest the node's owner built is not the panel's to list");
+        assert!(d.ours(&ours) && d.ours(&legacy));
+        assert!(!d.ours(&theirs), "a guest the node's owner built is not the panel's to list");
 
-        // It can still be addressed, which is what makes it importable: the
-        // Panel is shown where it is, and it has no identifier yet.
+        // A cluster entry carries no notes, so a marked guest is placed before
+        // it is named: the identifier arrives with its configuration.
+        assert_eq!(d.address_of(&ours).expect("a place").uuid, "");
+        // Unless an older agent wrote it where one call can reach it.
+        assert_eq!(d.address_of(&legacy).expect("a place").uuid, UUID);
+
+        // An unclaimed guest can still be addressed, which is what makes it
+        // importable: the Panel is shown where it is, with no identifier.
         let address = d.address_of(&theirs).expect("an unclaimed guest still has a place");
         assert_eq!(address.id, 100.into());
         assert_eq!(address.kind, MachineKind::Container);
@@ -1543,33 +1796,87 @@ mod tests {
     }
 
     #[test]
-    fn importing_a_guest_adds_one_tag_and_releasing_it_takes_only_that_one_back() {
+    fn what_has_been_read_once_does_not_have_to_be_read_again() {
         let d = driver();
-        let uuid = "7f1d2e1e-0000-4000-8000-000000000001";
+        let ours = resource(serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 110, "tags": "photon;web"}));
+        let theirs = resource(serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 120, "tags": "mail"}));
+        let id = d.address_of(&ours).expect("a place");
+
+        d.remember(&id, UUID);
+        assert_eq!(d.address_of(&ours).expect("a place").uuid, UUID, "metrics name it without reading anything");
+
+        // The same number on a guest that is not the panel's is never
+        // answered for out of the cache: releasing one and claiming another
+        // must not quietly hand the second the first one's name.
+        d.remember(&MachineId { id: 120.into(), ..id.clone() }, UUID);
+        assert_eq!(d.address_of(&theirs).expect("a place").uuid, "");
+
+        // And a number Proxmox is free to hand to another machine is dropped
+        // with the machine that held it.
+        d.forget(&id);
+        assert_eq!(d.address_of(&ours).expect("a place").uuid, "");
+    }
+
+    #[test]
+    fn importing_a_guest_adds_one_tag_and_one_line_and_releasing_takes_back_both() {
+        let d = driver();
         // What an administrator wrote on their own machine survives both ways,
         // including a tag of theirs that happens to carry the same prefix.
-        let before = "mail;photon-production";
-        let adopted = d.tags_param(uuid, &d.without_identifiers(before, uuid));
-        assert_eq!(adopted, format!("mail;photon-production;photon-{uuid}"));
-        assert_eq!(d.uuid_from_tags(&adopted).as_deref(), Some(uuid), "the machine answers to the panel");
+        let tags = "mail;photon-production";
+        let note = "billed to account 4412";
 
-        let released = d.without_identifiers(&adopted, uuid);
-        assert_eq!(released.join(";"), before, "releasing leaves the machine as it was");
-        assert_eq!(d.uuid_from_tags(&released.join(";")), None, "and answers to nobody, so it can be linked again");
+        let adopted = d.tags_param(&d.without_identifiers(tags, UUID));
+        assert_eq!(adopted, "mail;photon-production;photon");
+        assert!(d.marked(&adopted), "the machine answers to the panel");
+        let described = d.identity_param(UUID, Some(note)).1;
+
+        let kept = config(serde_json::json!({"tags": adopted, "description": described}));
+        assert_eq!(d.identity_of(&kept).as_deref(), Some(UUID));
+
+        let released = d.without_identifiers(&adopted, UUID).join(";");
+        let unwritten = d.notes.read(&described).description.unwrap_or_default();
+        assert_eq!(released, tags, "releasing leaves the tags as they were");
+        assert_eq!(unwritten, note, "and the note as it was");
+        assert_eq!(
+            d.identity_of(&config(serde_json::json!({"tags": released, "description": unwritten}))),
+            None,
+            "so the guest answers to nobody and can be linked again"
+        );
     }
 
     #[test]
     fn a_copy_loses_the_identifiers_it_inherited_and_keeps_the_rest() {
         let d = driver();
-        let source = "7f1d2e1e-0000-4000-8000-000000000001";
         let stray = "7f1d2e1e-0000-4000-8000-000000000009";
-        let tags = format!("photon-staging;{};{};web", d.uuid_tag(source), d.uuid_tag(stray));
-        // The source's marker goes, and so does anything else shaped like an
-        // identifier; what an administrator wrote stays.
-        assert_eq!(d.without_identifiers(&tags, source), vec!["photon-staging".to_string(), "web".to_string()]);
-        // And the copy ends up answering to its own identifier alone.
-        let kept = d.without_identifiers(&tags, source);
-        assert_eq!(d.tags_param("abc", &kept), "photon-staging;web;photon-abc");
+        let tags = format!("photon-staging;photon;photon-{UUID};photon-{stray};web");
+        // The marker goes, the source's own tag goes, and so does anything
+        // else shaped like an identifier; what an administrator wrote stays.
+        let kept = d.without_identifiers(&tags, UUID);
+        assert_eq!(kept, vec!["photon-staging".to_string(), "web".to_string()]);
+        // And the copy ends up marked once, answering to its own name alone.
+        assert_eq!(d.tags_param(&kept), "photon-staging;web;photon");
+    }
+
+    #[test]
+    fn neither_of_the_agents_marks_is_shown_back_to_the_panel() {
+        let d = driver();
+        let r = resource(serde_json::json!({"type": "qemu", "node": "pve1", "vmid": 110, "status": "running"}));
+        let cfg = config(serde_json::json!({
+            "name": "web-01",
+            "tags": format!("photon;web;photon-{UUID}"),
+            "description": format!("[photon] uuid={UUID}\nbilled to account 4412"),
+        }));
+
+        let machine = d.machine_from(&r, d.address_of(&r).expect("a place"), &cfg);
+        // The identifier is read off the configuration, since the cluster
+        // entry could not carry it.
+        assert_eq!(machine.id.uuid, UUID);
+        // And what comes back is what a person put there, with the agent's
+        // bookkeeping taken out of both fields — so writing the spec back
+        // cannot duplicate it, and cannot drop their note.
+        assert_eq!(machine.tags, ["web"]);
+        assert_eq!(machine.spec.tags, ["web"]);
+        assert_eq!(machine.spec.description.as_deref(), Some("billed to account 4412"));
     }
 
     #[test]
@@ -1676,55 +1983,6 @@ mod tests {
         assert_eq!(model::text(Some("two\nlines\n".into())).as_deref(), Some("two\nlines"));
         assert_eq!(model::text(Some("\n".into())), None);
         assert_eq!(model::text(None), None);
-    }
-
-    #[test]
-    fn a_uuid_is_told_apart_from_a_word() {
-        assert!(looks_like_uuid("7f1d2e1e-0000-4000-8000-000000000001"));
-        assert!(!looks_like_uuid("staging"));
-        assert!(!looks_like_uuid("7f1d2e1e-0000-4000-8000"));
-        assert!(!looks_like_uuid("zzzzzzzz-0000-4000-8000-000000000001"));
-    }
-
-    #[test]
-    fn tags_keep_what_the_panel_asked_for_and_add_the_marker() {
-        let d = driver();
-        let rendered = d.tags_param("abc", &["production".into(), "web".into()]);
-        assert_eq!(rendered, "production;web;photon-abc");
-        // Writing twice must not pile the marker up.
-        let again = d.tags_param("abc", &rendered.split(';').map(str::to_string).collect::<Vec<_>>());
-        assert_eq!(again, rendered);
-    }
-
-    #[test]
-    fn the_marker_tag_is_not_shown_back_to_the_panel() {
-        let d = driver();
-        let cfg: RawConfig = serde_json::from_str(r#"{"name":"web","tags":"production;photon-abc"}"#).unwrap();
-        let r = model::Resource {
-            kind: "qemu".into(),
-            node: Some("pve1".into()),
-            vmid: Some(101),
-            name: Some("web".into()),
-            status: Some("running".into()),
-            cpu: None,
-            maxcpu: None,
-            mem: None,
-            maxmem: None,
-            disk: None,
-            maxdisk: None,
-            netin: None,
-            netout: None,
-            diskread: None,
-            diskwrite: None,
-            uptime: Some(10),
-            template: Some(false),
-            tags: Some("production;photon-abc".into()),
-            lock: None,
-        };
-        let id = MachineId { uuid: "abc".into(), node: "pve1".into(), id: 101.into(), kind: MachineKind::Qemu };
-        let m = d.machine_from(&r, id, &cfg);
-        assert_eq!(m.tags, vec!["production".to_string()]);
-        assert_eq!(m.state, MachineState::Running);
     }
 
     #[test]

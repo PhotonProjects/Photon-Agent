@@ -58,7 +58,7 @@ that was written there untouched.
 | Reached over | `https` on the management port | the daemon's unix socket, or `https` | the daemon's unix socket, or `ssh` | `https` on the master's port 4085 |
 | Authenticated by | API token or ticket | socket permissions, or a client certificate | socket permissions, or an SSH key | the admin API key and password |
 | Identifier of a machine | guest number, reused | instance name | domain name | `vpsid`, a number |
-| A Panel machine is marked with | a tag | the `user.photon.uuid` key | an element in `<metadata>` | a line in the admin notes |
+| A Panel machine is marked with | the `photon` tag, and a line in its Notes | the `user.photon.uuid` key | an element in `<metadata>` | a line in the admin notes |
 | Cloud-init | native settings plus raw documents | documents the agent renders | ✗ build it into the image | ✗ an OS template and a root password |
 | Snapshots, live snapshots | ✅ | ✅ | ✅ | ✗ archives only |
 | Backups | ✅ vzdump, and a Proxmox Backup Server | ✅ archives, no restore in place | ✗ no archive catalogue | ✅ per server, restored in place |
@@ -78,8 +78,8 @@ the agent reports the difference to the Panel itself.
 
 | Area | Details |
 |---|---|
-| Machines | Virtual machines (QEMU/KVM) and containers (LXC) behind one model. Creation from blank, from an ISO, from a container template, by cloning a template or by restoring a backup. Reconfiguration, deletion, suspension, protection. A machine is tied to its Panel identifier by a tag, so the node can be rediscovered after the local index is lost. |
-| Existing guests | A node is never empty. Guests that belong to no Panel are listed as they are — processor, memory, disks, interfaces, cloud-init, snapshots, archives — and can be linked to the Panel one at a time. Linking writes a single tag: the machine is not restarted, renamed, moved or reconfigured, and releasing it later erases that tag and nothing else. |
+| Machines | Virtual machines (QEMU/KVM) and containers (LXC) behind one model. Creation from blank, from an ISO, from a container template, by cloning a template or by restoring a backup. Reconfiguration, deletion, suspension, protection. A machine is tied to its Panel identifier on the machine itself, so the node can be rediscovered after the local index is lost. |
+| Existing guests | A node is never empty. Guests that belong to no Panel are listed as they are — processor, memory, disks, interfaces, cloud-init, snapshots, archives — and can be linked to the Panel one at a time. Linking writes one tag and one line: the machine is not restarted, renamed, moved or reconfigured, and releasing it later erases exactly those two and nothing else. |
 | Processor | Core and socket layout, CPU model (`host` or a named model such as `x86-64-v2-AES` that keeps live migration possible), individual flags (`+aes`, `-pcid`), hard limit in fractional cores, relative weight, affinity to host cores, NUMA. |
 | Memory | Size, ballooning floor, shares, and the huge pages a latency-sensitive guest wants. |
 | Disks | IDE, SATA, SCSI, VirtIO and container mount points. Storage, size, format, cache mode, discard/TRIM, SSD emulation, I/O thread, read-only, per-disk read and write limits in bytes and in IOPS, and whether the disk is part of backups. Disks can be resized and moved to another storage without downtime. |
@@ -435,7 +435,7 @@ holds the node token and the hypervisor credentials.
 | `hypervisor.timeout`, `task_poll_interval`, `task_timeout` | `30`, `1000 ms`, `86400` | One API call, the poll interval of a running task, and how long a task may run before it is reported stuck. |
 | `machines.id_range` | `[100, 999999999]` | Range free hypervisor IDs are picked from. Proxmox reserves everything below 100; Incus names its instances and libvirt and Virtualizor number theirs themselves, so all three ignore it. |
 | `machines.storage`, `cloudinit_storage`, `bridge` | `local-lvm`, same, `vmbr0` | Defaults when a request names none. The Incus driver falls back to the `default` profile when the node has no storage pool or network by those names. |
-| `machines.tag_prefix` | `photon` | Prefix of the tag that ties a machine to its Panel identifier. Only Proxmox has tags: Incus uses the `user.photon.uuid` key, libvirt an element in `<metadata>`, and Virtualizor a line in the administrator's notes. |
+| `machines.tag_prefix` | `photon` | The word that marks a machine as the Panel's. On Proxmox it is the tag itself, with the identifier on a `[photon] uuid=…` line in the machine's Notes; the tag stays short so the guest tree stays readable. Incus uses the `user.photon.uuid` key instead, libvirt an element in `<metadata>`, and Virtualizor the same line in the administrator's notes. |
 | `machines.max_console_connections` | `4` | Console websockets open at once per machine. |
 | `machines.shutdown_timeout` | `180` | Seconds a graceful shutdown is given. |
 | `backups.storage`, `mode`, `compression` | `local`, `snapshot`, `zstd` | Defaults of a backup job. A PBS is a storage of type `pbs` here. |
