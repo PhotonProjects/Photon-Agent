@@ -560,121 +560,76 @@ supervising containers from a panel and driving a hypervisor's API are not the
 same job, and a table putting the two side by side would only flatter whichever
 one was asked to do less.
 
-What *can* be compared fairly is this agent against the daemons already
-running next to it, which poll the same hypervisor on the same host. Below is
-one 120-second window on the development node — Proxmox VE 9.2, eight cores,
-ten guests, statistics every 5 s, nobody logged into the web interface. Every
-figure is read from `/proc` by the same script in the same moment, so the
-kernel, the hardware and the definition of "memory" are identical for all of
-them.
+What *can* be compared is this agent against the other things on the node that
+answer the same question. The question is one **inventory** — every guest on
+the host, listed — and all three below can be asked for it:
 
-| Daemon | Procs | `RssAnon` | RSS | CPU (of one core) |
-|---|---|---|---|---|
-| `pveproxy` | 4 | 606.3 MiB | 674.0 MiB | 0.40 % |
-| `pvedaemon` | 4 | 140.8 MiB | 175.1 MiB | 0.22 % |
-| `spiceproxy` | 2 | 102.2 MiB | 120.5 MiB | 0.00 % |
-| `pvestatd` | 1 | 43.9 MiB | 55.3 MiB | 0.72 % |
-| `pve-ha-crm` | 1 | 33.8 MiB | 39.7 MiB | 0.03 % |
-| `pve-ha-lrm` | 1 | 31.9 MiB | 37.8 MiB | 0.07 % |
-| `pve-firewall` | 1 | 31.3 MiB | 38.2 MiB | 0.32 % |
-| `incusd` | 1 | 21.1 MiB | 51.3 MiB | 0.02 % |
-| `pvescheduler` | 1 | 14.3 MiB | 17.5 MiB | 0.01 % |
-| `pmxcfs` | 1 | 7.2 MiB | 38.0 MiB | 0.14 % |
-| **`photon-agent`** | **1** | **2.8 MiB** | **13.0 MiB** | **0.02 %** |
-| `rrdcached` | 1 | 1.4 MiB | 7.1 MiB | 0.02 % |
+| | Call | What comes back |
+|---|---|---|
+| Photon Agent | `GET /api/machines` | every guest in full: processor model, memory, every disk, every interface, cloud-init, boot order |
+| [FeatherTail](https://github.com/MythicalLTD/FeatherTail) 1.0.6 | `GET /api/v1/servers` + `/containers` | a summary line per guest: id, name, node, status, memory |
+| Proxmox API | `GET /cluster/resources` + one config read per guest | the same full configuration the agent returns |
 
-Read it as *what adding the agent costs*, not as a league table. The agent
-does **not** replace any of these: `pveproxy` serves the entire web interface,
-`pvedaemon` answers the whole API, `pve-firewall` writes the node's rules. The
-node's management stack comes to about **1034 MiB** of anonymous memory before
-the agent starts, and the agent adds **0.3 %** of that, and about 1 % of the
-CPU the stack already spends idle.
+**FeatherTail does considerably less for its call.** Where it costs more below,
+it is costing more for less, and the asymmetry flatters it rather than the
+reverse. The Proxmox API is the one doing genuinely equivalent work.
 
-The one line that is a like-for-like comparison is **`pvestatd`**: it is the
-Proxmox daemon that wakes on a cycle and polls every guest's usage, which is
-exactly what this agent's statistics loop does. It does that in 43.9 MiB and
-0.72 % of a core; the agent does it in 2.8 MiB and 0.02 %. That gap is mostly
-Perl against a compiled binary, and partly one `/cluster/resources` call per
-interval against a per-guest walk — not cleverness.
+Proxmox VE 9.2.11, eight cores, eleven guests, nobody logged into the web
+interface. Every figure is the mean of two full runs, read from each service's
+own control group — so a daemon is charged for the processes it forks. Method
+and caveats in [`contrib/bench-agent.md`](contrib/bench-agent.md).
 
-Caveats, because they decide whether the numbers mean anything:
+| | Memory, idle | Memory, load | CPU, idle | CPU, load | Served | On disk |
+|---|---|---|---|---|---|---|
+| **Photon Agent** | **2.8 MiB** | **3.0 MiB** | **0.02 %** | **0.15 %** | **98/s** | **10.1 MiB** |
+| FeatherTail | 143.3 MiB | 280.2 MiB | 32.7 % | 138.9 % | 0.49/s | 11.0 MiB |
+| Proxmox API | 261.7 MiB | 262.6 MiB | 0.74 % | 3.41 % | 29/s | 54.5 MiB |
 
-- **One host, one window.** This is a measurement, not a benchmark suite. It
-  has not been repeated across hardware, guest counts or load.
-- **`RssAnon` is summed across workers, RSS is not comparable that way.** The
-  Perl daemons fork workers that share interpreter pages, so adding up their
-  RSS double-counts; anonymous memory is private to each process, which is why
-  it is the column to read.
-- **The agent's own figure moves with recent work.** 2.3 MiB freshly started,
-  2.8 MiB after a few hundred API calls and a round of end-to-end tests.
+Memory is the control group's peak anonymous memory — what was really
+allocated, not the executable's own pages, which the kernel shares and
+reclaims. CPU is the share of one core. "Load" is one inventory every two
+seconds for sixty seconds; "served" is how many a saturated client gets back
+per second.
 
-Published figures from outside this project agree on the order of magnitude
-for the comparators, from operators' own reports rather than any vendor's
+Three things in that table are worth saying out loud rather than leaving to be
+inferred:
+
+- **FeatherTail spends a third of a core doing nothing.** Asked for nothing at
+  all, on its own default fifteen-second poll, it used 32.7 % of a core. Photon
+  Agent polls three times more often — every five seconds — for 0.02 %. The
+  difference is not tuning: FeatherTail answers by running `pvesh`, a Perl
+  program that loads the whole Proxmox module tree, once per cycle, where the
+  agent holds one pooled HTTPS connection open.
+- **It could not sustain the load rate.** Asked for one inventory every two
+  seconds, it served 14 of 30 while the other two served all 30, and its
+  138.9 % is one and a half cores for that smaller amount of work.
+- **The agent does not replace the Proxmox API; it sits in front of it.** When
+  the agent serves an inventory, `pveproxy` does work underneath — about 1.3 %
+  of a core in these runs. The agent's own 0.15 % is on top of that, not
+  instead of it.
+
+Caveats, because they decide whether any of this means anything:
+
+- **One host.** Two runs that agreed closely, but one machine, one guest count,
+  one hardware generation. It is a measurement, not a benchmark suite.
+- **Guest count matters, probably unequally.** FeatherTail's polling cost
+  scales with the number of guests it shells out for; eleven is a small node.
+- **FeatherTail 1.0.6 is young software** — a first-party package, installed
+  from its own apt repository with stock settings. These numbers describe that
+  version on that day, not a verdict on the project.
+- **An earlier version of this section overstated the Proxmox daemons**,
+  summing `RssAnon` across `pveproxy`'s forked workers and counting their
+  shared pages four times: 606 MiB where the kernel's own accounting says 204.
+  The table above is the corrected measurement.
+
+Published figures from outside this project agree on the order of magnitude for
+the comparators, from operators' own reports rather than any vendor's
 benchmark: Proxmox users report `pvestatd` at roughly
-[88–149 MiB RSS](https://forum.proxmox.com/threads/pve-system-process-memory-usage.118659/)
-and `pveproxy`/`pvedaemon` workers at 130–160 MiB each, and `libvirtd` is
-reported at [about 20–25 MiB idle](https://bugs.launchpad.net/bugs/2024114)
-— all well above what is measured here, and all for daemons doing a
-comparable job.
+[88–149 MiB](https://forum.proxmox.com/threads/pve-system-process-memory-usage.118659/)
+and `pveproxy`/`pvedaemon` workers at 130–160 MiB each, and `libvirtd` at
+[about 20–25 MiB idle](https://bugs.launchpad.net/bugs/2024114).
 
-For FeatherPanel's own agent there is nothing to cite: no independent
-measurement of it has been published, and FeatherPanel's
-[weekly benchmarks](https://featherpanel.com/benchmarks/) are of game-server
-daemons, which is the comparison this section refuses to make. That row of the
-table stays empty until somebody measures the two against the same hypervisor.
-
-## Development and tests
-
-```bash
-cargo test                  # unit tests
-cargo clippy --all-targets  # the release build refuses a warning
-cargo fmt
-```
-
-The tests cover the parts that are worth being sure about without a
-hypervisor in front of them: the property-string codec Proxmox configurations
-are written in, the translation between the neutral machine model and QEMU or
-LXC parameters, the DHCP packet codec and the server's decisions, the IPAM
-allocator, JWT verification and revocation, the configuration (validation,
-masking, dotted paths, round trips) and the reconcile loop's decisions.
-
-Cross-compiling to the architectures a release ships is done with
-[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
-
-```bash
-cargo zigbuild --target x86_64-unknown-linux-gnu.2.28
-```
-
-## Releases
-
-Pushing a version tag publishes a release: the
-[Release workflow](.github/workflows/release.yml) checks the formatting, the
-lints and the tests, builds the amd64 and arm64 binaries against glibc 2.28,
-and attaches them to a GitHub release with their checksums.
-
-```bash
-# after setting the new version in Cargo.toml
-git tag v0.2.0
-git push origin v0.2.0
-```
-
-The tag must match the version in `Cargo.toml`. To build the same files
-locally (zig and cargo-zigbuild installed):
-
-```bash
-cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28
-cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.28
-contrib/package-release.sh v0.2.0 dist
-```
-
-## License
-
-AGPL-3.0, see [LICENSE](LICENSE).
-
-## Notice
-
-<div align="center">
-  <img src="https://cdn.photonpanel.dev/notice/dark-fox-no-ai-notice-transparent.png" alt="No AI Notice" width="600">
-  <p><a href="https://eniko.itch.io/cute-fox-no-ai-notice" target="_blank"><strong>No AI Notice</strong></a> by Kitsune Games Team</p>
-
-</div>
+FeatherPanel's [weekly benchmarks](https://featherpanel.com/benchmarks/) are of
+game-server daemons and are not a comparison this agent belongs in; the numbers
+above were taken here instead, on one node, with both agents installed side by
+side.
