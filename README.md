@@ -532,11 +532,13 @@ In the other direction, the agent authenticates to the Panel with
   amd64 binary is about 10 MiB, with nothing else to install beside it.
 - Measured on the node it is developed against — Proxmox VE 9, ten guests,
   statistics every 5 s, idle API — the agent's own memory is **2.3 MiB**
-  (`RssAnon`). Its whole resident set is 12.4 MiB, but 10.1 of those are the
-  memory-mapped executable: clean, file-backed pages the kernel reclaims under
-  pressure and shares between processes. Both numbers are worth quoting; only
-  the first is memory the agent is actually using, and a comparison that puts
-  one against the other's opposite is meaningless.
+  (`RssAnon`) freshly started and 2.8 MiB after a few hundred API calls. Its
+  whole resident set is 13.0 MiB, but 10.2 of those are the memory-mapped
+  executable: clean, file-backed pages the kernel reclaims under pressure and
+  shares between processes. Both numbers are worth quoting; only the first is
+  memory the agent is actually using, and a comparison that puts one against
+  the other's opposite is meaningless. See
+  [what it costs beside what is already on the node](#what-it-costs-beside-what-is-already-on-the-node).
 
 ## Comparison with other agents
 
@@ -551,11 +553,75 @@ matters is not a number in a table:
 | Console | proxied by the agent, ticket never exposed | usually a redirect to the hypervisor |
 | Second hypervisor | a module behind a trait | usually a fork of the request layer |
 
-No measured comparison is published here yet. The Daemon's figures were taken
-with a benchmark that runs all of the daemons side by side under the same
-load; the equivalent for an agent needs a hypervisor to point them at, and
-that harness is not written. Numbers will be added when they have actually
-been measured rather than estimated.
+### What it costs beside what is already on the node
+
+There is no honest way to benchmark this agent against a game-server daemon:
+supervising containers from a panel and driving a hypervisor's API are not the
+same job, and a table putting the two side by side would only flatter whichever
+one was asked to do less.
+
+What *can* be compared fairly is this agent against the daemons already
+running next to it, which poll the same hypervisor on the same host. Below is
+one 120-second window on the development node — Proxmox VE 9.2, eight cores,
+ten guests, statistics every 5 s, nobody logged into the web interface. Every
+figure is read from `/proc` by the same script in the same moment, so the
+kernel, the hardware and the definition of "memory" are identical for all of
+them.
+
+| Daemon | Procs | `RssAnon` | RSS | CPU (of one core) |
+|---|---|---|---|---|
+| `pveproxy` | 4 | 606.3 MiB | 674.0 MiB | 0.40 % |
+| `pvedaemon` | 4 | 140.8 MiB | 175.1 MiB | 0.22 % |
+| `spiceproxy` | 2 | 102.2 MiB | 120.5 MiB | 0.00 % |
+| `pvestatd` | 1 | 43.9 MiB | 55.3 MiB | 0.72 % |
+| `pve-ha-crm` | 1 | 33.8 MiB | 39.7 MiB | 0.03 % |
+| `pve-ha-lrm` | 1 | 31.9 MiB | 37.8 MiB | 0.07 % |
+| `pve-firewall` | 1 | 31.3 MiB | 38.2 MiB | 0.32 % |
+| `incusd` | 1 | 21.1 MiB | 51.3 MiB | 0.02 % |
+| `pvescheduler` | 1 | 14.3 MiB | 17.5 MiB | 0.01 % |
+| `pmxcfs` | 1 | 7.2 MiB | 38.0 MiB | 0.14 % |
+| **`photon-agent`** | **1** | **2.8 MiB** | **13.0 MiB** | **0.02 %** |
+| `rrdcached` | 1 | 1.4 MiB | 7.1 MiB | 0.02 % |
+
+Read it as *what adding the agent costs*, not as a league table. The agent
+does **not** replace any of these: `pveproxy` serves the entire web interface,
+`pvedaemon` answers the whole API, `pve-firewall` writes the node's rules. The
+node's management stack comes to about **1034 MiB** of anonymous memory before
+the agent starts, and the agent adds **0.3 %** of that, and about 1 % of the
+CPU the stack already spends idle.
+
+The one line that is a like-for-like comparison is **`pvestatd`**: it is the
+Proxmox daemon that wakes on a cycle and polls every guest's usage, which is
+exactly what this agent's statistics loop does. It does that in 43.9 MiB and
+0.72 % of a core; the agent does it in 2.8 MiB and 0.02 %. That gap is mostly
+Perl against a compiled binary, and partly one `/cluster/resources` call per
+interval against a per-guest walk — not cleverness.
+
+Caveats, because they decide whether the numbers mean anything:
+
+- **One host, one window.** This is a measurement, not a benchmark suite. It
+  has not been repeated across hardware, guest counts or load.
+- **`RssAnon` is summed across workers, RSS is not comparable that way.** The
+  Perl daemons fork workers that share interpreter pages, so adding up their
+  RSS double-counts; anonymous memory is private to each process, which is why
+  it is the column to read.
+- **The agent's own figure moves with recent work.** 2.3 MiB freshly started,
+  2.8 MiB after a few hundred API calls and a round of end-to-end tests.
+
+Published figures from outside this project agree on the order of magnitude
+for the comparators, from operators' own reports rather than any vendor's
+benchmark: Proxmox users report `pvestatd` at roughly
+[88–149 MiB RSS](https://forum.proxmox.com/threads/pve-system-process-memory-usage.118659/)
+and `pveproxy`/`pvedaemon` workers at 130–160 MiB each, and `libvirtd` is
+reported at [about 20–25 MiB idle](https://bugs.launchpad.net/bugs/2024114)
+— all well above what is measured here, and all for daemons doing a
+comparable job.
+
+For FeatherPanel's own agent there is nothing to cite: no independent
+measurement of it has been published, and FeatherPanel's
+[weekly benchmarks](https://featherpanel.com/benchmarks/) are of game-server
+daemons, which is the comparison this section refuses to make. That row of the
+table stays empty until somebody measures the two against the same hypervisor.
 
 ## Development and tests
 
