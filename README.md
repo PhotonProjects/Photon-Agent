@@ -1,6 +1,6 @@
 <br>
 <p align="center">
-  <img src="https://cdn.photonpanel.dev/logos/daemon.png" alt="Photon Agent logo" width="400">
+  <img src="https://cdn.photonpanel.dev/logos/agent.png" alt="Photon Agent logo" width="400">
 </p>
 <br>
 
@@ -633,3 +633,15 @@ FeatherPanel's [weekly benchmarks](https://featherpanel.com/benchmarks/) are of
 game-server daemons and are not a comparison this agent belongs in; the numbers
 above were taken here instead, on one node, with both agents installed side by
 side.
+
+## License
+
+AGPL-3.0, see [LICENSE](LICENSE).
+
+## Notice
+
+<div align="center">
+  <img src="https://cdn.photonpanel.dev/notice/dark-fox-no-ai-notice-transparent.png" alt="No AI Notice" width="600">
+  <p><a href="https://eniko.itch.io/cute-fox-no-ai-notice" target="_blank"><strong>No AI Notice</strong></a> by Kitsune Games Team</p>
+
+</div>
